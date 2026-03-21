@@ -62,9 +62,9 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     header = 'Epoch: [{}]'.format(epoch)
     print_freq = 20
 
-    accum_iter  = args.accum_iter
-    decoder_mode = getattr(args, 'decoder_mode', 'sdf')
-    lambda_pc   = getattr(args, 'lambda_pc', 1.0)
+    accum_iter  = args.train.accum_iter
+    decoder_mode = args.decoder.mode
+    lambda_pc   = args.decoder.lambda_pc
 
     optimizer.zero_grad()
 
@@ -175,8 +175,8 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     header = 'Val Epoch: [{}]'.format(epoch)
     print_freq = 20
 
-    decoder_mode = getattr(args, 'decoder_mode', 'sdf')
-    lambda_pc    = getattr(args, 'lambda_pc', 1.0)
+    decoder_mode = args.decoder.mode
+    lambda_pc    = args.decoder.lambda_pc
 
     for points, labels, surface, gt_pc, _, _ in metric_logger.log_every(
             data_loader, print_freq, header):

@@ -1,43 +1,49 @@
 # ── Training ──────────────────────────────────────────────────────────────────
-batch_size: 4
-accum_iter: 16
-epochs: 500
-warmup_epochs: 5
-blr: 5.0e-5
-min_lr: 1.0e-6
-weight_decay: 0.05
-clip_grad: 1.0
-seed: 0
-start_epoch: 0
+train:
+  epochs: 500
+  warmup_epochs: 5
+  batch_size: 4
+  accum_iter: 16
+  seed: 0
+  clip_grad: 1.0
+
+# ── Optimizer ─────────────────────────────────────────────────────────────────
+optimizer:
+  blr: 5.0e-5          # base lr; scaled by effective batch size in train.py
+  min_lr: 1.0e-6
+  weight_decay: 0.05
 
 # ── Model ─────────────────────────────────────────────────────────────────────
-model: learnable_vec1024x16_dim1024_depth24_nb
-point_cloud_size: 8192        # number of surface points fed to the encoder
-use_checkpoint: true          # gradient checkpointing on transformer blocks (saves memory)
+model:
+  arch: learnable_vec1024x16_dim1024_depth24_nb
+  point_cloud_size: 8192    # surface points fed to encoder
+  use_checkpoint: true      # gradient checkpointing on transformer blocks
 
 # ── Decoder ───────────────────────────────────────────────────────────────────
-decoder_mode: sdf             # sdf | pc | both
-lambda_pc: 1.0                # weight for Chamfer loss when decoder_mode=both
-num_pc_points: 8192           # number of points the PC decoder outputs
-gt_pc_size: 8192              # number of GT surface points sampled for Chamfer
+decoder:
+  mode: sdf             # sdf | pc | both
+  lambda_pc: 1.0        # Chamfer loss weight in "both" mode
+  num_pc_points: 8192   # PC decoder output size
+  gt_pc_size: 8192      # GT surface points sampled for Chamfer supervision
 
 # ── Data ──────────────────────────────────────────────────────────────────────
-dataset_folder: ../data/shapenet_npz   # override: python train.py config.yaml dataset_folder=/path/to/data
-train_csv: null               # defaults to <dataset_folder>/shapenet_train.csv
-val_csv: null                 # defaults to <dataset_folder>/shapenet_val.csv
+data:
+  folder: ../data/shapenet_npz   # override: data.folder=/path/to/data
+  train_csv: null
+  val_csv: null
+  num_workers: 8
+  pin_mem: false
 
-# ── System ────────────────────────────────────────────────────────────────────
-num_workers: 8
-pin_mem: false
+# ── Infrastructure (flat — used by misc.py / lr_sched.py unchanged) ───────────
 device: cuda
+output_dir: output/ae/experiment
+log_dir: output/ae/experiment
+resume: null
+start_epoch: 0          # overwritten by misc.load_model when resuming
+lr: null                # computed in train.py from optimizer.blr + eff_batch
 
-# ── Distributed ───────────────────────────────────────────────────────────────
+# Distributed (set/read by misc.init_distributed_mode)
 world_size: 1
 local_rank: -1
 dist_on_itp: false
 dist_url: env://
-
-# ── Output ────────────────────────────────────────────────────────────────────
-output_dir: output/ae/experiment
-log_dir: output/ae/experiment
-resume: null
