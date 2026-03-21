@@ -1,0 +1,43 @@
+# ── Training ──────────────────────────────────────────────────────────────────
+batch_size: 4
+accum_iter: 16
+epochs: 500
+warmup_epochs: 5
+blr: 5.0e-5
+min_lr: 1.0e-6
+weight_decay: 0.05
+clip_grad: 1.0
+seed: 0
+start_epoch: 0
+
+# ── Model ─────────────────────────────────────────────────────────────────────
+model: learnable_vec1024x16_dim1024_depth24_nb
+point_cloud_size: 8192        # number of surface points fed to the encoder
+use_checkpoint: true          # gradient checkpointing on transformer blocks (saves memory)
+
+# ── Decoder ───────────────────────────────────────────────────────────────────
+decoder_mode: sdf             # sdf | pc | both
+lambda_pc: 1.0                # weight for Chamfer loss when decoder_mode=both
+num_pc_points: 8192           # number of points the PC decoder outputs
+gt_pc_size: 8192              # number of GT surface points sampled for Chamfer
+
+# ── Data ──────────────────────────────────────────────────────────────────────
+dataset_folder: ../data/shapenet_npz   # override: python train.py config.yaml dataset_folder=/path/to/data
+train_csv: null               # defaults to <dataset_folder>/shapenet_train.csv
+val_csv: null                 # defaults to <dataset_folder>/shapenet_val.csv
+
+# ── System ────────────────────────────────────────────────────────────────────
+num_workers: 8
+pin_mem: false
+device: cuda
+
+# ── Distributed ───────────────────────────────────────────────────────────────
+world_size: 1
+local_rank: -1
+dist_on_itp: false
+dist_url: env://
+
+# ── Output ────────────────────────────────────────────────────────────────────
+output_dir: output/ae/experiment
+log_dir: output/ae/experiment
+resume: null

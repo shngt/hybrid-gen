@@ -1,0 +1,22 @@
+name: vecset
+channels:
+  - pytorch
+  - nvidia
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+    - torch>=2.6.0
+    - torchvision
+    - numpy
+    - torch-cluster
+    - einops
+    - omegaconf
+    - trimesh
+    - point-cloud-utils
+    - open3d
+    - scipy
+    - PyMCubes
+    - tensorboard

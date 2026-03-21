@@ -12,7 +12,7 @@ from torch_cluster import fps
 
 import math
 
-from flash_attn import flash_attn_kvpacked_func
+# flash_attn replaced with torch SDPA
 
 def exists(val):
     return val is not None
@@ -66,13 +66,19 @@ class Attention(nn.Module):
         context = default(context, x)
         kv = self.to_kv(context)
 
-        q = rearrange(q, 'b n (h d) -> b n h d', h = h)
+        q = rearrange(q, 'b n (h d) -> b h n d', h = h)
         kv = rearrange(kv, 'b n (p h d) -> b n p h d', h = h, p=2)
+        k, v = kv.unbind(dim=2)
+        k = rearrange(k, 'b n h d -> b h n d')
+        v = rearrange(v, 'b n h d -> b h n d')
 
-        out = flash_attn_kvpacked_func(q.bfloat16(), kv.bfloat16(), window_size=(window_size, window_size))
+        # Only the math backend supports create_graph=True needed for eikonal loss.
+        # Flash and mem-efficient backends do not implement higher-order gradients.
+        with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
+            out = F.scaled_dot_product_attention(q.bfloat16(), k.bfloat16(), v.bfloat16())
         out = out.to(x.dtype)
 
-        return self.to_out(rearrange(out, 'b n h d -> b n (h d)'))
+        return self.to_out(rearrange(out, 'b h n d -> b n (h d)'))
         
 class PointEmbed(nn.Module):
     def __init__(self, hidden_dim=48, dim=128):

@@ -2,6 +2,7 @@
 
 import torch
 import torch.nn as nn
+from torch.utils.checkpoint import checkpoint
 
 from torch_cluster import fps
 
@@ -12,6 +13,36 @@ import math
 from .utils import PreNorm, Attention, FeedForward, subsample
 from .utils import PointEmbed
 from .bottleneck import Bottleneck, KLBottleneck, NormalizedBottleneck
+
+
+class PointCloudDecoder(nn.Module):
+    """FC-only point cloud decoder, following Achlioptas et al. ICML 2018.
+    (https://github.com/optas/latent_3d_points)
+
+    Architecture (canonical 'mlp_architecture_ala_iclr_18'):
+        latent [B, dim]  →  FC(256) + ReLU  →  FC(256) + ReLU
+                         →  FC(num_points * 3)  →  reshape [B, num_points, 3]
+
+    The latent is obtained by global average pooling the VecSet latent tokens.
+    No batch norm (matches the canonical decoder_args: b_norm=False).
+    """
+    def __init__(self, dim: int = 1024, num_points: int = 2048):
+        super().__init__()
+        self.num_points = num_points
+        self.fc = nn.Sequential(
+            nn.Linear(dim, 256),
+            nn.ReLU(),
+            nn.Linear(256, 256),
+            nn.ReLU(),
+            nn.Linear(256, num_points * 3),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: [B, num_latents, dim]  (VecSet transformer output)
+        feat = x.mean(dim=1)              # global avg pool → [B, dim]
+        pts = self.fc(feat)               # [B, num_points * 3]
+        return pts.view(x.shape[0], self.num_points, 3)
+
 
 class VecSetAutoEncoder(nn.Module):
     def __init__(
@@ -27,11 +58,14 @@ class VecSetAutoEncoder(nn.Module):
         query_type='point',
         bottleneck=None,
         bottleneck_args={},
+        num_pc_points=8192,
+        use_checkpoint=False,
     ):
         super().__init__()
 
         queries_dim = dim
-        
+
+        self.use_checkpoint = use_checkpoint
         self.depth = depth
 
         self.num_inputs = num_inputs
@@ -71,6 +105,7 @@ class VecSetAutoEncoder(nn.Module):
         nn.init.zeros_(self.to_outputs[1].bias)
         
         self.bottleneck = bottleneck(**bottleneck_args)
+        self.pc_decoder = PointCloudDecoder(dim=dim, num_points=num_pc_points)
 
 
     def encode(self, pc):
@@ -96,14 +131,18 @@ class VecSetAutoEncoder(nn.Module):
     def learn(self, x):
 
         x = self.bottleneck.post(x)
-        
+
         if self.query_type == 'learnable':
             x = x + self.latents.weight[None]
 
         for self_attn, self_ff in self.layers:
-            x = self_attn(x) + x
-            x = self_ff(x) + x
-        
+            if self.use_checkpoint:
+                x = checkpoint(lambda _x: self_attn(_x) + _x, x, use_reentrant=False)
+                x = checkpoint(lambda _x: self_ff(_x) + _x, x, use_reentrant=False)
+            else:
+                x = self_attn(x) + x
+                x = self_ff(x) + x
+
         return x
     
     def decode(self, x, queries):
@@ -127,61 +166,79 @@ class VecSetAutoEncoder(nn.Module):
         else:
             o = self.decode(x, queries).squeeze(-1)
 
-        return {'o': o, **bottleneck}
+        pc_pred = self.pc_decoder(x)   # [B, num_pc_points, 3]
 
-def create_autoencoder(depth=24, dim=512, M=512, N=2048, query_type='point', bottleneck=None, bottleneck_args={}):
+        return {'o': o, 'pc': pc_pred, **bottleneck}
+
+def create_autoencoder(depth=24, dim=512, M=512, N=2048, query_type='point',
+                       bottleneck=None, bottleneck_args={}, num_pc_points=8192,
+                       use_checkpoint=False):
     model = VecSetAutoEncoder(
-        depth=depth, dim=dim, output_dim=1, num_inputs=N, 
-        num_latents=M, query_type=query_type, 
-        bottleneck=bottleneck, 
+        depth=depth, dim=dim, output_dim=1, num_inputs=N,
+        num_latents=M, query_type=query_type,
+        bottleneck=bottleneck,
         bottleneck_args=bottleneck_args,
+        num_pc_points=num_pc_points,
+        use_checkpoint=use_checkpoint,
     )
     return model
 
-def learnable_vec1024x16_dim1024_depth24_nb(pc_size=8192):
+def learnable_vec1024x16_dim1024_depth24_nb(pc_size=8192, num_pc_points=8192, use_checkpoint=False):
     return create_autoencoder(
         depth=24, dim=1024, M=1024,
-        N=pc_size, query_type='learnable', 
-        bottleneck=NormalizedBottleneck, 
+        N=pc_size, query_type='learnable',
+        bottleneck=NormalizedBottleneck,
         bottleneck_args={'dim': 1024, 'latent_dim': 16},
+        num_pc_points=num_pc_points,
+        use_checkpoint=use_checkpoint,
     )
 
-def learnable_vec1024x32_dim1024_depth24_nb(pc_size=8192):
+def learnable_vec1024x32_dim1024_depth24_nb(pc_size=8192, num_pc_points=8192, use_checkpoint=False):
     return create_autoencoder(
         depth=24, dim=1024, M=1024,
-        N=pc_size, query_type='learnable', 
-        bottleneck=NormalizedBottleneck, 
+        N=pc_size, query_type='learnable',
+        bottleneck=NormalizedBottleneck,
         bottleneck_args={'dim': 1024, 'latent_dim': 32},
-    )
-    
-def point_vec1024x16_dim1024_depth24_nb(pc_size=8192):
-    return create_autoencoder(
-        depth=24, dim=1024, M=1024,
-        N=pc_size, query_type='point', 
-        bottleneck=NormalizedBottleneck, 
-        bottleneck_args={'dim': 1024, 'latent_dim': 16},
+        num_pc_points=num_pc_points,
+        use_checkpoint=use_checkpoint,
     )
 
-def point_vec1024x32_dim1024_depth24_nb(pc_size=8192):
+def point_vec1024x16_dim1024_depth24_nb(pc_size=8192, num_pc_points=8192, use_checkpoint=False):
     return create_autoencoder(
         depth=24, dim=1024, M=1024,
-        N=pc_size, query_type='point', 
-        bottleneck=NormalizedBottleneck, 
+        N=pc_size, query_type='point',
+        bottleneck=NormalizedBottleneck,
+        bottleneck_args={'dim': 1024, 'latent_dim': 16},
+        num_pc_points=num_pc_points,
+        use_checkpoint=use_checkpoint,
+    )
+
+def point_vec1024x32_dim1024_depth24_nb(pc_size=8192, num_pc_points=8192, use_checkpoint=False):
+    return create_autoencoder(
+        depth=24, dim=1024, M=1024,
+        N=pc_size, query_type='point',
+        bottleneck=NormalizedBottleneck,
         bottleneck_args={'dim': 1024, 'latent_dim': 32},
+        num_pc_points=num_pc_points,
+        use_checkpoint=use_checkpoint,
     )
-    
-def learnable_vec1024_dim1024_depth24(pc_size=8192):
+
+def learnable_vec1024_dim1024_depth24(pc_size=8192, num_pc_points=8192, use_checkpoint=False):
     return create_autoencoder(
         depth=24, dim=1024, M=1024,
-        N=pc_size, query_type='learnable', 
-        bottleneck=Bottleneck, 
+        N=pc_size, query_type='learnable',
+        bottleneck=Bottleneck,
         bottleneck_args={},
+        num_pc_points=num_pc_points,
+        use_checkpoint=use_checkpoint,
     )
-    
-def point_vec1024_dim1024_depth24(pc_size=8192):
+
+def point_vec1024_dim1024_depth24(pc_size=8192, num_pc_points=8192, use_checkpoint=False):
     return create_autoencoder(
         depth=24, dim=1024, M=1024,
-        N=pc_size, query_type='point', 
-        bottleneck=Bottleneck, 
+        N=pc_size, query_type='point',
+        bottleneck=Bottleneck,
         bottleneck_args={},
+        num_pc_points=num_pc_points,
+        use_checkpoint=use_checkpoint,
     )

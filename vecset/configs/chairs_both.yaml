@@ -1,0 +1,7 @@
+decoder_mode: both
+lambda_pc: 1.0
+output_dir: output/ae/chairs_both
+log_dir: output/ae/chairs_both
+# Eikonal backward needs more memory; use smaller batch
+batch_size: 4
+accum_iter: 16

@@ -1,0 +1,6 @@
+decoder_mode: sdf
+output_dir: output/ae/chairs_sdf
+log_dir: output/ae/chairs_sdf
+# Eikonal backward needs more memory than PC-only; use smaller batch
+batch_size: 4
+accum_iter: 16

@@ -4,11 +4,25 @@ samples/
 shapenet*
 *.csv
 *.empty
-__pycache__
-build
-dist
-*.egg-info
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.egg-info/
 output/
+vecset/output/
 vecset/README
 eval.py
-extensions
+extensions/
+
+# Training orchestration logs (machine-specific)
+launch_experiments.out
+vecset/run_10epoch_trials.out
+*.swp
+*.swo
+
+# Data (transfer separately)
+data/
+
+# OS
+.DS_Store
