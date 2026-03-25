@@ -11,21 +11,7 @@ import utils.misc as misc
 import utils.lr_sched as lr_sched
 
 
-def calc_iou(output, labels, threshold):
-    target = torch.zeros_like(labels)
-    target[labels >= threshold] = 1
-
-    pred = torch.zeros_like(output)
-    pred[output >= threshold] = 1
-
-    accuracy = (pred == target).float().sum(dim=1) / target.shape[1]
-    accuracy = accuracy.mean()
-    intersection = (pred * target).sum(dim=1)
-    union = (pred + target).gt(0).sum(dim=1) + 1e-5
-    iou = intersection * 1.0 / union
-    iou = iou.mean()
-    return iou
-
+# ── Loss helpers ───────────────────────────────────────────────────────────────
 
 def points_gradient(inputs, outputs):
     d_points = torch.ones_like(outputs, requires_grad=False, device=outputs.device)
@@ -52,6 +38,182 @@ def chamfer_loss(pred: torch.Tensor, gt: torch.Tensor, n_subsample: int = 2048) 
     return dist.min(dim=2)[0].mean() + dist.min(dim=1)[0].mean()
 
 
+def surfel_loss(pred_xyz: torch.Tensor, pred_normals: torch.Tensor,
+                gt_xyz: torch.Tensor,   gt_normals: torch.Tensor,
+                n_subsample: int = 2048):
+    """Bidirectional Chamfer (positions) + normal alignment at matched pairs.
+
+    Normal alignment: 1 - |cos(n_pred, n_gt)| at nearest-neighbour pairs,
+    bidirectional. Uses absolute cosine so flipped normals don't add loss.
+
+    Returns: (loss_cd, loss_normal_align) — both scalar tensors.
+    """
+    def subsample(xyz, normals):
+        if xyz.shape[1] > n_subsample:
+            idx = torch.randperm(xyz.shape[1], device=xyz.device)[:n_subsample]
+            return xyz[:, idx], normals[:, idx]
+        return xyz, normals
+
+    pred_xyz, pred_normals = subsample(pred_xyz, pred_normals)
+    gt_xyz,   gt_normals   = subsample(gt_xyz,   gt_normals)
+
+    dist = torch.cdist(pred_xyz.float(), gt_xyz.float())   # [B, n, m]
+
+    # Chamfer on positions
+    pred_nn_idx = dist.min(dim=2)[1]   # [B, n] — nearest gt for each pred
+    gt_nn_idx   = dist.min(dim=1)[1]   # [B, m] — nearest pred for each gt
+    loss_cd = dist.min(dim=2)[0].mean() + dist.min(dim=1)[0].mean()
+
+    # Normal alignment at matched pairs (bidirectional)
+    def gather_normals(normals, idx):
+        # normals: [B, M, 3], idx: [B, N] → [B, N, 3]
+        return torch.gather(normals, 1, idx.unsqueeze(-1).expand(-1, -1, 3))
+
+    gt_matched   = gather_normals(gt_normals.float(),   pred_nn_idx)
+    pred_matched = gather_normals(pred_normals.float(), gt_nn_idx)
+
+    cos_pred = (pred_normals.float() * gt_matched).sum(-1).abs()    # [B, n]
+    cos_gt   = (gt_normals.float()   * pred_matched).sum(-1).abs()  # [B, m]
+    loss_normal = (1 - cos_pred).mean() + (1 - cos_gt).mean()
+
+    return loss_cd, loss_normal
+
+
+def _build_sdf_inputs(points, surface, use_eikonal, use_consistency,
+                      use_normals=False):
+    """Assemble the full query tensor for the SDF decoder.
+
+    Surface queries are always appended last so that output[:, -S:] always
+    indexes them regardless of which optional terms are active.
+
+    When use_normals=True, GT-normal consistency is replaced by cross-decoder
+    consistency (computed separately), so surface_for_norm is not needed.
+
+    Returns:
+        points_all:       [B, n_query + ..., 3] — full input to model
+        surface_for_norm: surface clone with grad enabled (or None)
+    """
+    # GT-normal consistency needs grad-enabled surface queries; cross-decoder doesn't
+    need_gt_consistency = use_consistency and not use_normals
+    if need_gt_consistency:
+        surface_for_norm = surface.clone().requires_grad_(True)
+        if use_eikonal:
+            points_all = torch.cat([points, surface.detach(), surface_for_norm], dim=1)
+        else:
+            points_all = torch.cat([points, surface_for_norm], dim=1)
+    else:
+        surface_for_norm = None
+        points_all = torch.cat([points, surface.detach()], dim=1)
+    return points_all, surface_for_norm
+
+
+def cross_decoder_consistency(model, latent, pc_pred, lambda_normal,
+                              n_subsample=1024, bidirectional=False):
+    """Cross-decoder consistency: align PC decoder normals with SDF gradients.
+
+    Queries the SDF decoder at the PC decoder's predicted positions and
+    compares the SDF gradient direction with the predicted surfel normals.
+
+    Loss = f(p)² + λ * ||n_pred - ∇f/||∇f||||²
+
+    Args:
+        model:     model (or model.module for DDP) — needs .sdf_decoder
+        latent:    [B, latent_dim] encoder output
+        pc_pred:   [B, N, 6] predicted surfels (xyz + normals)
+        lambda_normal: weight for normal alignment term
+        n_subsample: subsample predicted points for memory efficiency
+        bidirectional: if True, gradients flow to both SDF and PC decoders;
+                       if False (default), only the SDF decoder is trained
+    """
+    pred_xyz     = pc_pred[:, :, :3]
+    pred_normals = F.normalize(pc_pred[:, :, 3:], dim=-1)
+
+    # Subsample for memory
+    if pred_xyz.shape[1] > n_subsample:
+        idx = torch.randperm(pred_xyz.shape[1], device=pred_xyz.device)[:n_subsample]
+        pred_xyz     = pred_xyz[:, idx]
+        pred_normals = pred_normals[:, idx]
+
+    # xyz always detached+re-enabled: autograd needs leaf tensor for spatial gradient
+    query_pts = pred_xyz.detach().clone().requires_grad_(True)
+
+    # Query SDF decoder at predicted positions
+    sdf_decoder = model.module.sdf_decoder if hasattr(model, 'module') else model.sdf_decoder
+    lat = latent if bidirectional else latent.detach()
+    sdf_at_pred = sdf_decoder(lat, query_pts)   # [B, n_subsample]
+
+    # Compute SDF gradient w.r.t. query positions
+    grad = points_gradient(query_pts, sdf_at_pred)           # [B, n_subsample, 3]
+    grad_unit = grad / (grad.norm(dim=-1, keepdim=True) + 1e-8)
+
+    # Bidirectional: keep pred_normals in graph so PC decoder gets gradient signal
+    normals = pred_normals if bidirectional else pred_normals.detach()
+    norm_align = (normals - grad_unit).pow(2).sum(dim=-1).mean()
+
+    loss = sdf_at_pred.pow(2).mean() + lambda_normal * norm_align
+    return loss, norm_align
+
+
+def _compute_sdf_losses(output, labels, points, n_query, n_surf, n_vol,
+                        criterion, lambda_near, lambda_eikonal,
+                        use_eikonal, use_consistency, sdf_clamp,
+                        surface_for_norm, surface_normals, lambda_normal,
+                        use_normals=False):
+    """Compute all SDF-related losses.
+
+    Args:
+        output:    model SDF output  [B, n_query + ..., 1] or [B, N]
+        labels:    ground-truth SDF  [B, n_query]
+        points:    vol+near query points (with grad if use_eikonal)
+        n_query:   number of vol+near points  (= points.shape[1])
+        n_surf:    number of surface points   (= surface.shape[1])
+        n_vol:     number of vol points (first n_vol of the query)
+        use_normals: if True, skip GT-normal consistency (cross-decoder handles it)
+
+    Returns dict with keys: vol, near, surface, sdf (total),
+    and optionally: eikonal, consistency, norm_align.
+    """
+    losses = {}
+
+    # Eikonal regularisation: ||grad_f|| = 1 on vol+near points
+    if use_eikonal:
+        grad = points_gradient(points, output[:, :n_query])
+        losses['eikonal'] = (grad.norm(2, dim=-1) - 1).pow(2).mean()
+
+    # Vol + near SDF L1 (with optional DeepSDF clamping)
+    out_vol,  gt_vol  = output[:, :n_vol],       labels[:, :n_vol]
+    out_near, gt_near = output[:, n_vol:n_query], labels[:, n_vol:n_query]
+    if sdf_clamp is not None:
+        out_vol  = out_vol.clamp(-sdf_clamp,  sdf_clamp);  gt_vol  = gt_vol.clamp(-sdf_clamp,  sdf_clamp)
+        out_near = out_near.clamp(-sdf_clamp, sdf_clamp);  gt_near = gt_near.clamp(-sdf_clamp, sdf_clamp)
+    losses['vol']  = criterion(out_vol,  gt_vol)
+    losses['near'] = criterion(out_near, gt_near)
+
+    # Surface SDF ≈ 0  (surface queries are always the last n_surf outputs)
+    sdf_surf = output[:, -n_surf:]
+    losses['surface'] = sdf_surf.abs().mean()
+
+    # GT-normal consistency: f(p)^2 + lambda * ||n_gt - grad_f / ||grad_f|| ||^2
+    # Skipped when use_normals=True — cross_decoder_consistency handles it instead.
+    if use_consistency and not use_normals:
+        grad_surf = points_gradient(surface_for_norm, sdf_surf)
+        grad_unit = grad_surf / (grad_surf.norm(dim=-1, keepdim=True) + 1e-8)
+        losses['norm_align']  = (surface_normals - grad_unit).pow(2).sum(dim=-1).mean()
+        losses['consistency'] = sdf_surf.pow(2).mean() + lambda_normal * losses['norm_align']
+
+    # Combine into total SDF loss
+    total = losses['vol'] + lambda_near * losses['near'] + losses['surface']
+    if use_eikonal:
+        total = total + lambda_eikonal * losses['eikonal']
+    if 'consistency' in losses:
+        total = total + losses['consistency']
+    losses['sdf'] = total
+
+    return losses
+
+
+# ── Training / validation loops ────────────────────────────────────────────────
+
 def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                     data_loader: Iterable, optimizer: torch.optim.Optimizer,
                     device: torch.device, epoch: int, loss_scaler, max_norm: float = 0,
@@ -62,61 +224,100 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     header = 'Epoch: [{}]'.format(epoch)
     print_freq = 20
 
-    accum_iter  = args.train.accum_iter
-    decoder_mode = args.decoder.mode
-    lambda_pc   = args.decoder.lambda_pc
+    accum_iter       = args.train.accum_iter
+    decoder_mode     = args.decoder.mode
+    lambda_near      = args.decoder.lambda_near
+    lambda_eikonal   = args.decoder.lambda_eikonal
+    n_vol            = args.decoder.n_vol
+    lambda_pc        = args.decoder.lambda_pc
+    lambda_normal_pc = args.decoder.lambda_normal_pc
+    use_eikonal      = args.decoder.use_eikonal
+    sdf_clamp        = args.decoder.sdf_clamp
+    use_consistency  = args.decoder.use_consistency
+    lambda_normal    = args.decoder.lambda_normal
+    use_normals      = args.model.use_normals
+    bidirectional_consistency = getattr(args.decoder, 'bidirectional_consistency', False)
+    lambda_consistency = getattr(args.decoder, 'lambda_consistency', 1.0)
 
     optimizer.zero_grad()
 
     if log_writer is not None:
         print('log_dir: {}'.format(log_writer.log_dir))
 
-    for data_iter_step, (points, labels, surface, gt_pc, _, _) in enumerate(
+    for data_iter_step, (points, labels, surface, gt_pc, surface_normals, gt_normals, _, _) in enumerate(
             metric_logger.log_every(data_loader, print_freq, header)):
 
         if data_iter_step % accum_iter == 0:
             lr_sched.adjust_learning_rate(
                 optimizer, data_iter_step / len(data_loader) + epoch, args)
 
-        points  = points.to(device, non_blocking=True)
-        labels  = labels.to(device, non_blocking=True)
-        surface = surface.to(device, non_blocking=True)
-        gt_pc   = gt_pc.to(device, non_blocking=True)
+        points          = points.to(device, non_blocking=True)
+        labels          = labels.to(device, non_blocking=True)
+        surface         = surface.to(device, non_blocking=True)
+        gt_pc           = gt_pc.to(device, non_blocking=True)
+        surface_normals = surface_normals.to(device, non_blocking=True)
+        gt_normals      = gt_normals.to(device, non_blocking=True)
+
+        # Build encoder input: xyz only, or xyz+normals (surfels)
+        surface_enc = torch.cat([surface, surface_normals], dim=-1) if use_normals else surface
 
         with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=False):
 
             if decoder_mode in ('sdf', 'both'):
-                # Detach surface from the query tensor so the eikonal create_graph
-                # only traverses the decoder (1 cross-attn layer), not the full
-                # encoder + 24-layer transformer. This avoids OOM from the MATH
-                # backend materialising the whole graph.
-                # surface is still passed as pc to the encoder (without detach).
-                points = points.requires_grad_(True)
-                points_all = torch.cat([points, surface.detach()], dim=1)
-                outputs = model(surface, points_all)
-                output  = outputs['o']
-
-                # Eikonal on vol+near points only (first 2048 of queries)
-                grad = points_gradient(points, output[:, :2048])
-
-                with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=False):
-                    loss_eikonal = (grad.norm(2, dim=-1) - 1).pow(2).mean()
-                    loss_vol     = criterion(output[:, :1024],     labels[:, :1024])
-                    loss_near    = criterion(output[:, 1024:2048],  labels[:, 1024:2048])
-                    loss_surface = output[:, 2048:].abs().mean()
-                    loss_sdf = loss_vol + 10 * loss_near + 0.001 * loss_eikonal + 1 * loss_surface
+                if use_eikonal:
+                    points = points.requires_grad_(True)
+                points_all, surface_for_norm = _build_sdf_inputs(
+                    points, surface, use_eikonal, use_consistency, use_normals)
+                outputs    = model(surface_enc, points_all)
+                sdf_losses = _compute_sdf_losses(
+                    outputs['o'], labels, points,
+                    n_query=points.shape[1], n_surf=surface.shape[1], n_vol=n_vol,
+                    criterion=criterion, lambda_near=lambda_near, lambda_eikonal=lambda_eikonal,
+                    use_eikonal=use_eikonal, use_consistency=use_consistency,
+                    sdf_clamp=sdf_clamp,
+                    surface_for_norm=surface_for_norm,
+                    surface_normals=surface_normals,
+                    lambda_normal=lambda_normal,
+                    use_normals=use_normals,
+                )
             else:
                 points_all = torch.cat([points, surface.detach()], dim=1)
-                outputs = model(surface, points_all)
+                outputs    = model(surface_enc, points_all)
+                sdf_losses = {}
+
+            if decoder_mode in ('pc', 'both'):
+                pc_pred = outputs['pc']
+                if use_normals:
+                    pc_normals = F.normalize(pc_pred[:, :, 3:], dim=-1)
+                    loss_chamfer, loss_normal_pc = surfel_loss(
+                        pc_pred[:, :, :3], pc_normals,
+                        gt_pc, gt_normals)
+                    loss_pc = loss_chamfer + lambda_normal_pc * loss_normal_pc
+                else:
+                    loss_chamfer = chamfer_loss(pc_pred[:, :, :3], gt_pc)
+                    loss_normal_pc = None
+                    loss_pc = loss_chamfer
+
+            # Cross-decoder consistency: use predicted surfel normals
+            # instead of GT normals to align SDF gradients with PC decoder
+            cross_consistency_loss = None
+            if use_consistency and use_normals and decoder_mode in ('pc', 'both'):
+                cross_consistency_loss, cross_norm_align = cross_decoder_consistency(
+                    model, outputs['latent'], outputs['pc'],
+                    lambda_normal=lambda_normal,
+                    bidirectional=bidirectional_consistency,
+                )
 
             if decoder_mode == 'sdf':
-                loss = loss_sdf
+                loss = sdf_losses['sdf']
             elif decoder_mode == 'pc':
-                loss_chamfer = chamfer_loss(outputs['pc'], gt_pc)
-                loss = loss_chamfer
+                loss = loss_pc
+                if cross_consistency_loss is not None:
+                    loss = loss + lambda_consistency * cross_consistency_loss
             else:  # both
-                loss_chamfer = chamfer_loss(outputs['pc'], gt_pc)
-                loss = loss_sdf + lambda_pc * loss_chamfer
+                loss = sdf_losses['sdf'] + lambda_pc * loss_pc
+                if cross_consistency_loss is not None:
+                    loss = loss + lambda_consistency * cross_consistency_loss
 
         loss_value = loss.item()
         if not math.isfinite(loss_value):
@@ -133,16 +334,22 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
         torch.cuda.synchronize()
 
         metric_logger.update(loss=loss_value)
-        if decoder_mode in ('sdf', 'both'):
-            metric_logger.update(loss_vol=loss_vol.item(),
-                                 loss_near=loss_near.item(),
-                                 loss_eikonal=loss_eikonal.item(),
-                                 loss_surface=loss_surface.item())
-            metric_logger.update(
-                vol_iou=calc_iou(output[:, :1024],    labels[:, :1024],    0).item(),
-                near_iou=calc_iou(output[:, 1024:2048], labels[:, 1024:2048], 0).item())
+        if sdf_losses:
+            metric_logger.update(loss_vol=sdf_losses['vol'].item(),
+                                 loss_near=sdf_losses['near'].item(),
+                                 loss_surface=sdf_losses['surface'].item())
+            if use_eikonal:
+                metric_logger.update(loss_eikonal=sdf_losses['eikonal'].item())
+            if 'consistency' in sdf_losses:
+                metric_logger.update(loss_consistency=sdf_losses['consistency'].item(),
+                                     loss_norm_align=sdf_losses['norm_align'].item())
         if decoder_mode in ('pc', 'both'):
             metric_logger.update(loss_chamfer=loss_chamfer.item())
+            if use_normals and loss_normal_pc is not None:
+                metric_logger.update(loss_normal_pc=loss_normal_pc.item())
+        if cross_consistency_loss is not None:
+            metric_logger.update(loss_cross_consistency=cross_consistency_loss.item(),
+                                 loss_cross_norm_align=cross_norm_align.item())
 
         max_lr = max(g["lr"] for g in optimizer.param_groups)
         metric_logger.update(lr=max_lr)
@@ -151,14 +358,23 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
         if log_writer is not None and (data_iter_step + 1) % accum_iter == 0:
             epoch_1000x = int((data_iter_step / len(data_loader) + epoch) * 1000)
             log_writer.add_scalar('train/loss', loss_value_reduce, epoch_1000x)
-            log_writer.add_scalar('train/lr',   max_lr, epoch_1000x)
-            if decoder_mode in ('sdf', 'both'):
-                log_writer.add_scalar('train/loss_vol',     loss_vol.item(),     epoch_1000x)
-                log_writer.add_scalar('train/loss_near',    loss_near.item(),    epoch_1000x)
-                log_writer.add_scalar('train/loss_eikonal', loss_eikonal.item(), epoch_1000x)
-                log_writer.add_scalar('train/loss_surface', loss_surface.item(), epoch_1000x)
+            log_writer.add_scalar('train/lr',   max_lr,            epoch_1000x)
+            if sdf_losses:
+                log_writer.add_scalar('train/loss_vol',     sdf_losses['vol'].item(),     epoch_1000x)
+                log_writer.add_scalar('train/loss_near',    sdf_losses['near'].item(),    epoch_1000x)
+                log_writer.add_scalar('train/loss_surface', sdf_losses['surface'].item(), epoch_1000x)
+                if use_eikonal:
+                    log_writer.add_scalar('train/loss_eikonal',    sdf_losses['eikonal'].item(),    epoch_1000x)
+                if 'consistency' in sdf_losses:
+                    log_writer.add_scalar('train/loss_consistency', sdf_losses['consistency'].item(), epoch_1000x)
+                    log_writer.add_scalar('train/loss_norm_align',  sdf_losses['norm_align'].item(),  epoch_1000x)
             if decoder_mode in ('pc', 'both'):
                 log_writer.add_scalar('train/loss_chamfer', loss_chamfer.item(), epoch_1000x)
+                if use_normals and loss_normal_pc is not None:
+                    log_writer.add_scalar('train/loss_normal_pc', loss_normal_pc.item(), epoch_1000x)
+            if cross_consistency_loss is not None:
+                log_writer.add_scalar('train/loss_cross_consistency', cross_consistency_loss.item(), epoch_1000x)
+                log_writer.add_scalar('train/loss_cross_norm_align', cross_norm_align.item(), epoch_1000x)
 
     metric_logger.synchronize_between_processes()
     print("Averaged stats:", metric_logger)
@@ -169,7 +385,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
 def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                   data_loader: Iterable, device: torch.device, epoch: int,
                   log_writer=None, args=None):
-    """Validation pass — no eikonal, no gradient accumulation."""
+    """Validation pass — no gradient-based losses (eikonal/consistency)."""
     model.eval()
     metric_logger = misc.MetricLogger(delimiter="  ")
     header = 'Val Epoch: [{}]'.format(epoch)
@@ -177,37 +393,50 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
 
     decoder_mode = args.decoder.mode
     lambda_pc    = args.decoder.lambda_pc
+    sdf_clamp    = args.decoder.sdf_clamp
+    use_normals  = args.model.use_normals
 
-    for points, labels, surface, gt_pc, _, _ in metric_logger.log_every(
+    for points, labels, surface, gt_pc, surface_normals, gt_normals, _, _ in metric_logger.log_every(
             data_loader, print_freq, header):
 
-        points  = points.to(device, non_blocking=True)
-        labels  = labels.to(device, non_blocking=True)
-        surface = surface.to(device, non_blocking=True)
-        gt_pc   = gt_pc.to(device, non_blocking=True)
+        points          = points.to(device, non_blocking=True)
+        labels          = labels.to(device, non_blocking=True)
+        surface         = surface.to(device, non_blocking=True)
+        gt_pc           = gt_pc.to(device, non_blocking=True)
+        surface_normals = surface_normals.to(device, non_blocking=True)
+        gt_normals      = gt_normals.to(device, non_blocking=True)
+
+        surface_enc = torch.cat([surface, surface_normals], dim=-1) if use_normals else surface
 
         # Val split: points = near_points only [B, 1024, 3]
-        points_all = torch.cat([points, surface.detach()], dim=1)  # [B, 1024+pc_size, 3]
-        n_query = points.shape[1]                          # 1024
-
-        outputs = model(surface, points_all)
+        n_query    = points.shape[1]
+        points_all = torch.cat([points, surface.detach()], dim=1)
+        outputs    = model(surface_enc, points_all)
 
         loss_value = 0.0
 
         if decoder_mode in ('sdf', 'both'):
-            output       = outputs['o']
-            loss_near    = criterion(output[:, :n_query],    labels[:, :n_query])
+            output = outputs['o']
+            out_near, gt_near = output[:, :n_query], labels[:, :n_query]
+            if sdf_clamp is not None:
+                out_near = out_near.clamp(-sdf_clamp, sdf_clamp)
+                gt_near  = gt_near.clamp(-sdf_clamp, sdf_clamp)
+            loss_near    = criterion(out_near, gt_near)
             loss_surface = output[:, n_query:].abs().mean()
-            loss_sdf     = 10 * loss_near + loss_surface
-            loss_value  += loss_sdf.item()
-            metric_logger.update(
-                loss_near=loss_near.item(),
-                loss_surface=loss_surface.item(),
-                near_iou=calc_iou(output[:, :n_query], labels[:, :n_query], 0).item())
+            loss_value  += (10 * loss_near + loss_surface).item()
+            metric_logger.update(loss_near=loss_near.item(),
+                                 loss_surface=loss_surface.item())
 
         if decoder_mode in ('pc', 'both'):
-            loss_chamfer = chamfer_loss(outputs['pc'], gt_pc)
-            loss_value  += lambda_pc * loss_chamfer.item()
+            pc_pred = outputs['pc']
+            if use_normals:
+                pc_normals = F.normalize(pc_pred[:, :, 3:], dim=-1)
+                loss_chamfer, loss_normal_pc = surfel_loss(
+                    pc_pred[:, :, :3], pc_normals, gt_pc, gt_normals)
+                metric_logger.update(loss_normal_pc=loss_normal_pc.item())
+            else:
+                loss_chamfer = chamfer_loss(pc_pred[:, :, :3], gt_pc)
+            loss_value += lambda_pc * loss_chamfer.item()
             metric_logger.update(loss_chamfer=loss_chamfer.item())
 
         metric_logger.update(loss=loss_value)
@@ -222,7 +451,6 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
         if 'loss_near' in stats:
             log_writer.add_scalar('val/loss_near',    stats['loss_near'],    epoch)
             log_writer.add_scalar('val/loss_surface', stats['loss_surface'], epoch)
-            log_writer.add_scalar('val/near_iou',     stats['near_iou'],     epoch)
         if 'loss_chamfer' in stats:
             log_writer.add_scalar('val/loss_chamfer', stats['loss_chamfer'], epoch)
 

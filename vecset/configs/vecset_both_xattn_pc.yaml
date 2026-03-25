@@ -1,0 +1,25 @@
+model:
+  arch: learnable_vec512x16_dim512_depth8_nb_xattn_pc
+  point_cloud_size: 8192
+  use_checkpoint: true
+  use_normals: false
+decoder:
+  mode: both
+  lambda_pc: 1.0
+  use_eikonal: true
+  use_consistency: false
+  pc_decoder_layers: 2
+  num_pc_points: 2048
+  gt_pc_size: 2048
+train:
+  epochs: 500
+  batch_size: 2
+  accum_iter: 32
+optimizer:
+  blr: 5.0e-5
+  weight_decay: 0.05
+output_dir: output/ae/vecset_both_xattn_pc
+log_dir: output/ae/vecset_both_xattn_pc
+
+data:
+  augment: true

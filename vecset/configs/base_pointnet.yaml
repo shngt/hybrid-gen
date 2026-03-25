@@ -1,0 +1,34 @@
+# Base config for PointNet + DeepSDF experiments.
+# Inherits all infrastructure from base.yaml — this file only overrides
+# model/training settings that differ from the VecSet baseline.
+
+model:
+  arch: pointnet_deepsdf_256
+  point_cloud_size: 8192
+  use_checkpoint: false        # not needed — no transformer blocks
+
+train:
+  batch_size: 32               # much lighter model, can use large batches
+  accum_iter: 2
+  epochs: 500
+  warmup_epochs: 5
+  clip_grad: 1.0
+  seed: 0
+
+optimizer:
+  blr: 5.0e-4                  # higher LR suits smaller MLP models
+  min_lr: 1.0e-6
+  weight_decay: 1.0e-4
+
+decoder:
+  mode: sdf
+  lambda_pc: 1.0
+  num_pc_points: 8192
+  gt_pc_size: 8192
+
+data:
+  folder: ../data/shapenet_npz
+  train_csv: null
+  val_csv: null
+  num_workers: 8
+  pin_mem: true                # small batches fit in pinned mem easily

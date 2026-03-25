@@ -44,6 +44,58 @@ class PointCloudDecoder(nn.Module):
         return pts.view(x.shape[0], self.num_points, 3)
 
 
+class CrossAttentionPCDecoder(nn.Module):
+    """Cross-attention point cloud decoder (3DShape2VecSet-style).
+
+    Mirrors the SDF decoder's cross-attention mechanism but outputs (B, N, 3)
+    point positions instead of (B, N, 1) SDF values.
+
+    Architecture:
+        learned_queries [1, N, dim]  (broadcast to batch)
+        → num_layers × { cross-attn(queries, latent_tokens) + self-attn + FF }
+        → LayerNorm → Linear(dim, 3) → (B, N, 3)
+    """
+    def __init__(self, dim: int = 1024, num_points: int = 8192,
+                 num_layers: int = 4, dim_head: int = 64):
+        super().__init__()
+        self.num_points = num_points
+        heads = dim // dim_head
+
+        # Learned query tokens
+        self.queries = nn.Parameter(torch.randn(1, num_points, dim) * 0.02)
+
+        # Decoder layers: cross-attn → self-attn → feedforward
+        self.layers = nn.ModuleList()
+        for _ in range(num_layers):
+            self.layers.append(nn.ModuleList([
+                PreNorm(dim, Attention(dim, dim, heads=heads, dim_head=dim_head)),  # cross
+                PreNorm(dim, Attention(dim, heads=heads, dim_head=dim_head)),        # self
+                PreNorm(dim, FeedForward(dim)),
+            ]))
+
+        self.to_xyz = nn.Sequential(
+            nn.LayerNorm(dim),
+            nn.Linear(dim, 3),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            x: latent tokens [B, M, dim] from the transformer
+        Returns:
+            points: [B, num_points, 3]
+        """
+        B = x.shape[0]
+        q = self.queries.expand(B, -1, -1)  # [B, N, dim]
+
+        for cross_attn, self_attn, ff in self.layers:
+            q = cross_attn(q, context=x) + q
+            q = self_attn(q) + q
+            q = ff(q) + q
+
+        return self.to_xyz(q)
+
+
 class VecSetAutoEncoder(nn.Module):
     def __init__(
         self,
@@ -59,6 +111,8 @@ class VecSetAutoEncoder(nn.Module):
         bottleneck=None,
         bottleneck_args={},
         num_pc_points=8192,
+        pc_decoder_type='fc',
+        pc_decoder_layers=4,
         use_checkpoint=False,
     ):
         super().__init__()
@@ -70,7 +124,7 @@ class VecSetAutoEncoder(nn.Module):
 
         self.num_inputs = num_inputs
         self.num_latents = num_latents
-        
+
         self.query_type = query_type
         if query_type == 'point':
             pass
@@ -85,7 +139,7 @@ class VecSetAutoEncoder(nn.Module):
         ])
 
         self.point_embed = PointEmbed(dim=dim)
-        
+
         self.layers = nn.ModuleList([])
 
         for i in range(depth):
@@ -100,12 +154,19 @@ class VecSetAutoEncoder(nn.Module):
             nn.LayerNorm(queries_dim),
             nn.Linear(queries_dim, output_dim)
         )
-        
+
         nn.init.zeros_(self.to_outputs[1].weight)
         nn.init.zeros_(self.to_outputs[1].bias)
-        
+
         self.bottleneck = bottleneck(**bottleneck_args)
-        self.pc_decoder = PointCloudDecoder(dim=dim, num_points=num_pc_points)
+
+        if pc_decoder_type == 'cross_attn':
+            self.pc_decoder = CrossAttentionPCDecoder(
+                dim=dim, num_points=num_pc_points,
+                num_layers=pc_decoder_layers, dim_head=dim_head,
+            )
+        else:
+            self.pc_decoder = PointCloudDecoder(dim=dim, num_points=num_pc_points)
 
 
     def encode(self, pc):
@@ -172,6 +233,7 @@ class VecSetAutoEncoder(nn.Module):
 
 def create_autoencoder(depth=24, dim=512, M=512, N=2048, query_type='point',
                        bottleneck=None, bottleneck_args={}, num_pc_points=8192,
+                       pc_decoder_type='fc', pc_decoder_layers=4,
                        use_checkpoint=False):
     model = VecSetAutoEncoder(
         depth=depth, dim=dim, output_dim=1, num_inputs=N,
@@ -179,11 +241,13 @@ def create_autoencoder(depth=24, dim=512, M=512, N=2048, query_type='point',
         bottleneck=bottleneck,
         bottleneck_args=bottleneck_args,
         num_pc_points=num_pc_points,
+        pc_decoder_type=pc_decoder_type,
+        pc_decoder_layers=pc_decoder_layers,
         use_checkpoint=use_checkpoint,
     )
     return model
 
-def learnable_vec1024x16_dim1024_depth24_nb(pc_size=8192, num_pc_points=8192, use_checkpoint=False):
+def learnable_vec1024x16_dim1024_depth24_nb(pc_size=8192, num_pc_points=8192, use_checkpoint=False, **kwargs):
     return create_autoencoder(
         depth=24, dim=1024, M=1024,
         N=pc_size, query_type='learnable',
@@ -193,7 +257,7 @@ def learnable_vec1024x16_dim1024_depth24_nb(pc_size=8192, num_pc_points=8192, us
         use_checkpoint=use_checkpoint,
     )
 
-def learnable_vec1024x32_dim1024_depth24_nb(pc_size=8192, num_pc_points=8192, use_checkpoint=False):
+def learnable_vec1024x32_dim1024_depth24_nb(pc_size=8192, num_pc_points=8192, use_checkpoint=False, **kwargs):
     return create_autoencoder(
         depth=24, dim=1024, M=1024,
         N=pc_size, query_type='learnable',
@@ -203,7 +267,7 @@ def learnable_vec1024x32_dim1024_depth24_nb(pc_size=8192, num_pc_points=8192, us
         use_checkpoint=use_checkpoint,
     )
 
-def point_vec1024x16_dim1024_depth24_nb(pc_size=8192, num_pc_points=8192, use_checkpoint=False):
+def point_vec1024x16_dim1024_depth24_nb(pc_size=8192, num_pc_points=8192, use_checkpoint=False, **kwargs):
     return create_autoencoder(
         depth=24, dim=1024, M=1024,
         N=pc_size, query_type='point',
@@ -213,7 +277,7 @@ def point_vec1024x16_dim1024_depth24_nb(pc_size=8192, num_pc_points=8192, use_ch
         use_checkpoint=use_checkpoint,
     )
 
-def point_vec1024x32_dim1024_depth24_nb(pc_size=8192, num_pc_points=8192, use_checkpoint=False):
+def point_vec1024x32_dim1024_depth24_nb(pc_size=8192, num_pc_points=8192, use_checkpoint=False, **kwargs):
     return create_autoencoder(
         depth=24, dim=1024, M=1024,
         N=pc_size, query_type='point',
@@ -223,7 +287,7 @@ def point_vec1024x32_dim1024_depth24_nb(pc_size=8192, num_pc_points=8192, use_ch
         use_checkpoint=use_checkpoint,
     )
 
-def learnable_vec1024_dim1024_depth24(pc_size=8192, num_pc_points=8192, use_checkpoint=False):
+def learnable_vec1024_dim1024_depth24(pc_size=8192, num_pc_points=8192, use_checkpoint=False, **kwargs):
     return create_autoencoder(
         depth=24, dim=1024, M=1024,
         N=pc_size, query_type='learnable',
@@ -233,12 +297,40 @@ def learnable_vec1024_dim1024_depth24(pc_size=8192, num_pc_points=8192, use_chec
         use_checkpoint=use_checkpoint,
     )
 
-def point_vec1024_dim1024_depth24(pc_size=8192, num_pc_points=8192, use_checkpoint=False):
+def point_vec1024_dim1024_depth24(pc_size=8192, num_pc_points=8192, use_checkpoint=False, **kwargs):
     return create_autoencoder(
         depth=24, dim=1024, M=1024,
         N=pc_size, query_type='point',
         bottleneck=Bottleneck,
         bottleneck_args={},
         num_pc_points=num_pc_points,
+        use_checkpoint=use_checkpoint,
+    )
+
+# ── Cross-attention PC decoder variants ──────────────────────────────────────
+
+def learnable_vec1024x16_dim1024_depth24_nb_xattn_pc(pc_size=8192, num_pc_points=8192,
+                                                      pc_decoder_layers=4, use_checkpoint=False, **kwargs):
+    return create_autoencoder(
+        depth=24, dim=1024, M=1024,
+        N=pc_size, query_type='learnable',
+        bottleneck=NormalizedBottleneck,
+        bottleneck_args={'dim': 1024, 'latent_dim': 16},
+        num_pc_points=num_pc_points,
+        pc_decoder_type='cross_attn',
+        pc_decoder_layers=pc_decoder_layers,
+        use_checkpoint=use_checkpoint,
+    )
+
+def learnable_vec512x16_dim512_depth8_nb_xattn_pc(pc_size=8192, num_pc_points=8192,
+                                                    pc_decoder_layers=2, use_checkpoint=False, **kwargs):
+    return create_autoencoder(
+        depth=8, dim=512, M=512,
+        N=pc_size, query_type='learnable',
+        bottleneck=NormalizedBottleneck,
+        bottleneck_args={'dim': 512, 'latent_dim': 16},
+        num_pc_points=num_pc_points,
+        pc_decoder_type='cross_attn',
+        pc_decoder_layers=pc_decoder_layers,
         use_checkpoint=use_checkpoint,
     )

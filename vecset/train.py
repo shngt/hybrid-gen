@@ -24,7 +24,7 @@ import utils.misc as misc
 from utils.config import load_config, save_config
 from utils.shapenet import ShapeNet
 from utils.misc import NativeScalerWithGradNormCount as NativeScaler
-from models import autoencoder
+import models as model_registry
 from engines.engine_ae import train_one_epoch, val_one_epoch
 
 
@@ -44,21 +44,24 @@ def main(cfg):
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
 
+    augment = getattr(cfg.data, 'augment', True)
     dataset_train = ShapeNet(
         split='train',
-        sdf_sampling=True, sdf_size=1024,
+        sdf_sampling=True, sdf_size=cfg.decoder.sdf_size,
         surface_sampling=True, surface_size=cfg.model.point_cloud_size,
         gt_pc_size=cfg.decoder.gt_pc_size,
         dataset_folder=cfg.data.folder,
         csv_path=cfg.data.train_csv,
+        augment=augment,
     )
     dataset_val = ShapeNet(
         split='val',
-        sdf_sampling=True, sdf_size=1024,
+        sdf_sampling=True, sdf_size=cfg.decoder.sdf_size,
         surface_sampling=True, surface_size=cfg.model.point_cloud_size,
         gt_pc_size=cfg.decoder.gt_pc_size,
         dataset_folder=cfg.data.folder,
         csv_path=cfg.data.val_csv,
+        augment=False,   # never augment val
     )
     print(f"Train: {len(dataset_train)}  Val: {len(dataset_val)}")
 
@@ -91,10 +94,20 @@ def main(cfg):
         drop_last=False,
     )
 
-    model = autoencoder.__dict__[cfg.model.arch](
+    model = model_registry.__dict__[cfg.model.arch](
         pc_size=cfg.model.point_cloud_size,
         num_pc_points=cfg.decoder.num_pc_points,
         use_checkpoint=cfg.model.use_checkpoint,
+        use_normals=cfg.model.use_normals,
+        latent_dim=cfg.model.latent_dim,
+        enc_dims=list(cfg.model.enc_dims),
+        enc_fc_dim=cfg.model.enc_fc_dim,
+        sdf_hidden_dim=cfg.model.sdf_hidden_dim,
+        n_sdf_layers=cfg.model.n_sdf_layers,
+        sdf_dropout=cfg.model.sdf_dropout,
+        sdf_skip_layer=cfg.model.sdf_skip_layer,
+        pc_hidden_dim=cfg.model.pc_hidden_dim,
+        pc_decoder_layers=getattr(cfg.decoder, 'pc_decoder_layers', 4),
     )
     model.to(device)
 

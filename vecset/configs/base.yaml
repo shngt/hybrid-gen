@@ -18,13 +18,38 @@ model:
   arch: learnable_vec1024x16_dim1024_depth24_nb
   point_cloud_size: 8192    # surface points fed to encoder
   use_checkpoint: true      # gradient checkpointing on transformer blocks
+  use_normals: false        # if true: encoder takes xyz+normals [B,N,6], PC decoder outputs xyz+normals
+  # Architecture dims (used by pointnet_deepsdf; ignored by VecSet arch)
+  latent_dim: 256           # shared latent dimension
+  enc_dims: [64, 128, 1024] # PointNet per-point conv widths
+  enc_fc_dim: 512           # FC layer between max-pool and latent
+  sdf_hidden_dim: 512       # DeepSDF MLP hidden width
+  n_sdf_layers: 8           # DeepSDF MLP depth
+  sdf_dropout: 0.2          # DeepSDF dropout rate
+  sdf_skip_layer: 4         # skip connection injection layer (0-indexed)
+  pc_hidden_dim: 256        # PC decoder FC hidden width
 
 # ── Decoder ───────────────────────────────────────────────────────────────────
 decoder:
   mode: sdf             # sdf | pc | both
+  # SDF loss weights
+  lambda_near: 10.0     # weight on near-surface SDF points (vs vol points at weight 1)
+  lambda_eikonal: 0.001 # weight on eikonal regularization term
+  # Point counts
+  n_vol: 1024           # vol points per batch item (first n_vol of the SDF query)
+  sdf_size: 1024        # SDF samples drawn per epoch item (vol + near each = sdf_size/2 train, sdf_size val)
+  # PC decoder
   lambda_pc: 1.0        # Chamfer loss weight in "both" mode
   num_pc_points: 8192   # PC decoder output size
   gt_pc_size: 8192      # GT surface points sampled for Chamfer supervision
+  # Optional regularizers
+  lambda_normal_pc: 0.1 # weight for normal alignment loss in surfel PC decoder (use_normals=true)
+  use_eikonal: true     # whether to compute eikonal regularization
+  sdf_clamp: null       # clamp SDF pred+GT to [-delta, delta]; null = no clamping (DeepSDF: 0.1)
+  use_consistency: false  # IGR-style consistency: f(p)^2 + lambda_normal*||n - grad_f/|grad_f|||^2
+  lambda_normal: 0.01     # weight for normal alignment term in consistency loss
+  bidirectional_consistency: false  # if true, consistency loss trains both SDF and PC decoders
+  lambda_consistency: 1.0           # weight on cross-decoder consistency loss
 
 # ── Data ──────────────────────────────────────────────────────────────────────
 data:
@@ -33,6 +58,23 @@ data:
   val_csv: null
   num_workers: 8
   pin_mem: false
+  augment: true    # random rotation + axis-flip; disable for canonical-frame models (PointNet, DeepSDF)
+
+# ── Rectified Flow (used by train_flow.py) ───────────────────────────────────
+flow:
+  latent_dir: output/latents/experiment   # directory with cached train_latents.pt / val_latents.pt
+  hidden_dim: 1024        # velocity MLP hidden width
+  n_layers: 6             # number of residual blocks
+  time_dim: 256           # sinusoidal time embedding dimension
+  dropout: 0.0
+  lr: 1.0e-4
+  min_lr: 1.0e-6
+  weight_decay: 1.0e-4
+  use_amp: false           # mixed precision
+  normalize_latents: false # (deprecated — use whiten instead)
+  whiten: pca              # none | zscore | pca (PCA whitening recommended)
+  save_every: 50           # checkpoint save frequency (epochs)
+  sample_steps: 100        # Euler steps for ODE sampling at eval time
 
 # ── Infrastructure (flat — used by misc.py / lr_sched.py unchanged) ───────────
 device: cuda

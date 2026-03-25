@@ -16,13 +16,20 @@ eval.py
 extensions/
 
 # Training orchestration logs (machine-specific)
-launch_experiments.out
-vecset/run_10epoch_trials.out
+*.out
 *.swp
 *.swo
+
+# Shell scripts (machine-specific launch scripts)
+vecset/run_*.sh
+vecset/launch_*.sh
 
 # Data (transfer separately)
 data/
 
 # OS
 .DS_Store
+
+# Checkpoints and generated outputs
+*.pth
+*.pt

@@ -56,9 +56,13 @@ def process_one(mesh_path: str, save_path: str) -> bool:
         scale = (1.0 / np.abs(vw).max()) * 0.9
         vw = (vw * scale).astype(np.float32)
 
-        # Surface points
+        # Surface points + normals
         fid, bc = pcu.sample_mesh_random(vw, fw, N_SURFACE)
-        surface_points = pcu.interpolate_barycentric_coords(fw, fid, bc, vw)
+        surface_points  = pcu.interpolate_barycentric_coords(fw, fid, bc, vw)
+        vertex_normals  = pcu.estimate_mesh_vertex_normals(vw, fw)
+        surface_normals = pcu.interpolate_barycentric_coords(fw, fid, bc, vertex_normals)
+        norms = np.linalg.norm(surface_normals, axis=1, keepdims=True)
+        surface_normals = (surface_normals / (norms + 1e-8)).astype(np.float32)
 
         # Volume points (uniform in [-1, 1]^3)
         vol_points = (np.random.rand(N_VOL, 3) * 2 - 1).astype(np.float32)
@@ -79,7 +83,8 @@ def process_one(mesh_path: str, save_path: str) -> bool:
                  vol_sdf=vol_sdf.astype(np.float32),
                  near_points=near_points,
                  near_sdf=near_sdf.astype(np.float32),
-                 surface_points=surface_points.astype(np.float32))
+                 surface_points=surface_points.astype(np.float32),
+                 surface_normals=surface_normals)
         return True
     except Exception:
         print(f"[WARN] Failed: {mesh_path}")
