@@ -1,7 +1,7 @@
 *.ply
 *.obj
 samples/
-shapenet*
+data/shapenet*
 *.csv
 *.empty
 __pycache__/
