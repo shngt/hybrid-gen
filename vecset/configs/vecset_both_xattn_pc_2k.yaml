@@ -1,0 +1,28 @@
+model:
+  arch: learnable_vec512x16_dim512_depth8_nb_xattn_pc
+  point_cloud_size: 8192
+  use_checkpoint: true
+  use_normals: false
+decoder:
+  mode: both
+  lambda_pc: 1.0
+  use_eikonal: true
+  use_consistency: false
+  pc_decoder_layers: 2
+  num_pc_points: 2048
+  gt_pc_size: 2048
+train:
+  epochs: 2000
+  batch_size: 1
+  accum_iter: 64
+optimizer:
+  blr: 5.0e-5
+  weight_decay: 0.05
+output_dir: output/ae/vecset_both_xattn_pc_2k
+log_dir: output/ae/vecset_both_xattn_pc_2k
+resume: output/ae/vecset_both_xattn_pc/checkpoint-499.pth
+start_epoch: 500
+
+data:
+  folder: /mnt/LIVELAB_NAS/shashank/3d_joint_rep/data/shapenet_npz
+  augment: false

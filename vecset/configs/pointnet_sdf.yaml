@@ -13,9 +13,10 @@ model:
   pc_hidden_dim: 256
 decoder:
   mode: sdf
-  use_eikonal: false    # original DeepSDF uses clamped L1, not eikonal
+  lambda_pc: 1.0
+  use_eikonal: false
   use_consistency: false
-  sdf_clamp: 0.1        # clamp SDF values to [-0.1, 0.1] (DeepSDF default)
+  sdf_clamp: 0.1
 train:
   batch_size: 32
   accum_iter: 2

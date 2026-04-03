@@ -10,6 +10,8 @@ Produces:
     output_dir/
         train_latents.pt   — {'latents': [N_train, D], 'paths': [N_train]}
         val_latents.pt     — {'latents': [N_val, D],   'paths': [N_val]}
+
+For VecSet models, latents are [B, M, D] per shape and get flattened to [B, M*D].
 """
 
 import argparse
@@ -22,9 +24,10 @@ from tqdm import tqdm
 
 from utils.config import load_config
 from utils.shapenet import ShapeNet
+from utils.model_builder import build_model, load_checkpoint, is_vecset, encode as model_encode
 
 
-def cache_split(model, dataset, batch_size, device, use_normals):
+def cache_split(model, dataset, batch_size, device, use_normals, vecset_mode):
     loader = torch.utils.data.DataLoader(
         dataset, batch_size=batch_size, shuffle=False,
         num_workers=4, pin_memory=True, drop_last=False,
@@ -40,12 +43,10 @@ def cache_split(model, dataset, batch_size, device, use_normals):
             surface_normals = batch[4].to(device)   # [B, 8192, 3]
             npz_paths = batch[7]                    # tuple of strings
 
-            if use_normals:
-                surface_enc = torch.cat([surface, surface_normals], dim=-1)
-            else:
-                surface_enc = surface
-
-            latent = model.encoder(surface_enc)     # [B, latent_dim]
+            latent = model_encode(model, surface, surface_normals, use_normals)
+            if vecset_mode:
+                # Flatten [B, M, D] → [B, M*D]
+                latent = latent.reshape(latent.shape[0], -1)
             all_latents.append(latent.cpu())
             all_paths.extend(npz_paths)
 
@@ -65,40 +66,16 @@ def main():
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     use_normals = cfg.model.use_normals
 
-    from models.pointnet_ae import pointnet_deepsdf
-    assert cfg.model.arch == 'pointnet_deepsdf', \
-        f"Only pointnet_deepsdf supported, got {cfg.model.arch}"
-    model = pointnet_deepsdf(
-        pc_size=cfg.model.point_cloud_size,
-        num_pc_points=cfg.decoder.num_pc_points,
-        use_checkpoint=False,
-        use_normals=use_normals,
-        latent_dim=cfg.model.latent_dim,
-        enc_dims=list(cfg.model.enc_dims),
-        enc_fc_dim=cfg.model.enc_fc_dim,
-        sdf_hidden_dim=cfg.model.sdf_hidden_dim,
-        n_sdf_layers=cfg.model.n_sdf_layers,
-        sdf_dropout=cfg.model.sdf_dropout,
-        sdf_skip_layer=cfg.model.sdf_skip_layer,
-        pc_hidden_dim=cfg.model.pc_hidden_dim,
-    )
+    model = build_model(cfg, device)
+    load_checkpoint(model, args.checkpoint)
+    model.eval()
+    vecset_mode = is_vecset(model)
+    print(f"Loaded checkpoint from {args.checkpoint} ({'VecSet' if vecset_mode else 'PointNet'})")
 
-    # Load checkpoint (remap old encoder key names if needed)
-    ckpt = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
-    state = ckpt['model']
-    if 'encoder.conv1.weight' in state:
-        remap = {}
-        for k, v in state.items():
-            nk = k
-            for i, old_i in enumerate(['1', '2', '3']):
-                nk = nk.replace(f'encoder.conv{old_i}.', f'encoder.convs.{i}.')
-                nk = nk.replace(f'encoder.bn{old_i}.', f'encoder.bns.{i}.')
-            nk = nk.replace('encoder.bn4.', 'encoder.bn_fc.')
-            remap[nk] = v
-        state = remap
-    model.load_state_dict(state)
-    model.to(device)
-    print(f"Loaded checkpoint from {args.checkpoint}")
+    if vecset_mode:
+        # VecSet: batch_size=1 due to memory, latents will be flattened
+        args.batch_size = 1
+        print(f"VecSet mode: batch_size=1, latents will be flattened to [B, M*D]")
 
     # Build datasets (no SDF sampling needed, just surface for encoding)
     ds_kwargs = dict(
@@ -117,14 +94,14 @@ def main():
 
     # Cache train
     train_latents, train_paths = cache_split(
-        model, dataset_train, args.batch_size, device, use_normals)
+        model, dataset_train, args.batch_size, device, use_normals, vecset_mode)
     torch.save({'latents': train_latents, 'paths': train_paths},
                os.path.join(args.output_dir, 'train_latents.pt'))
     print(f"Train latents: {train_latents.shape} → {args.output_dir}/train_latents.pt")
 
     # Cache val
     val_latents, val_paths = cache_split(
-        model, dataset_val, args.batch_size, device, use_normals)
+        model, dataset_val, args.batch_size, device, use_normals, vecset_mode)
     torch.save({'latents': val_latents, 'paths': val_paths},
                os.path.join(args.output_dir, 'val_latents.pt'))
     print(f"Val latents: {val_latents.shape} → {args.output_dir}/val_latents.pt")

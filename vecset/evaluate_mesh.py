@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import models as model_registry
 from utils.config import load_config, save_config
 from utils.shapenet import ShapeNet
+from utils.model_builder import build_model, load_checkpoint, is_vecset, encode as model_encode, decode_sdf
 import utils.misc as misc
 
 
@@ -43,26 +44,36 @@ def build_grid(resolution: int, device: torch.device) -> torch.Tensor:
 
 def query_sdf_grid(model, latent: torch.Tensor, resolution: int,
                    device: torch.device, chunk: int = 100_000) -> np.ndarray:
-    """Query model SDF decoder on a dense grid; returns [N, N, N] numpy array."""
+    """Query model SDF decoder on a dense grid; returns [N, N, N] numpy array.
+
+    latent: [1, D] for PointNet or [1, M, D] for VecSet (batched).
+    """
     grid_pts = build_grid(resolution, device)   # [N^3, 3]
     sdf_vals = []
     with torch.no_grad():
         for i in range(0, grid_pts.shape[0], chunk):
             q = grid_pts[i:i+chunk].unsqueeze(0)          # [1, chunk, 3]
-            lat = latent.unsqueeze(0)                      # [1, latent_dim]
-            sdf_vals.append(model.sdf_decoder(lat, q).squeeze(0))
+            sdf_vals.append(decode_sdf(model, latent, q).squeeze(0))
     sdf = torch.cat(sdf_vals).reshape(resolution, resolution, resolution)
     return sdf.cpu().numpy()
 
 
 def extract_mesh(sdf_vol: np.ndarray, resolution: int) -> trimesh.Trimesh:
-    """Run marching cubes on SDF volume; rescale verts to [-1, 1]^3."""
+    """Run marching cubes on SDF volume; rescale verts to [-1, 1]^3.
+
+    Keeps only the largest connected component to remove floaters.
+    """
     if sdf_vol.min() >= 0 or sdf_vol.max() <= 0:
         return None   # no zero crossing — skip degenerate shapes
     verts, faces, _, _ = marching_cubes(sdf_vol, level=0.0)
     # voxel index → world coordinate in [-1, 1]
     verts = verts / (resolution - 1) * 2.0 - 1.0
-    return trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+    mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+    # Keep largest connected component
+    components = mesh.split(only_watertight=False)
+    if len(components) > 1:
+        mesh = max(components, key=lambda m: len(m.faces))
+    return mesh
 
 
 def sample_mesh_points(mesh: trimesh.Trimesh, n: int) -> np.ndarray:
@@ -95,28 +106,17 @@ def main():
     device = torch.device(cfg.device)
 
     # ── Model ─────────────────────────────────────────────────────────────────
-    model = model_registry.__dict__[cfg.model.arch](
-        pc_size=cfg.model.point_cloud_size,
-        num_pc_points=cfg.decoder.num_pc_points,
-        use_checkpoint=cfg.model.use_checkpoint,
-        use_normals=cfg.model.use_normals,
-        latent_dim=cfg.model.latent_dim,
-        enc_dims=list(cfg.model.enc_dims),
-        enc_fc_dim=cfg.model.enc_fc_dim,
-        sdf_hidden_dim=cfg.model.sdf_hidden_dim,
-        n_sdf_layers=cfg.model.n_sdf_layers,
-        sdf_dropout=cfg.model.sdf_dropout,
-        sdf_skip_layer=cfg.model.sdf_skip_layer,
-        pc_hidden_dim=cfg.model.pc_hidden_dim,
-    ).to(device)
-    model.eval()
-
     if not cfg.resume:
         print("[ERROR] --resume / resume= must point to a checkpoint"); sys.exit(1)
 
-    ckpt = torch.load(cfg.resume, map_location='cpu', weights_only=False)
-    state = ckpt.get('model', ckpt)
-    model.load_state_dict(state, strict=True)
+    # Fix legacy arch name
+    if cfg.model.arch == 'pointnet_deepsdf_256':
+        from omegaconf import OmegaConf
+        OmegaConf.update(cfg, 'model.arch', 'pointnet_deepsdf')
+
+    model = build_model(cfg, device)
+    model.eval()
+    load_checkpoint(model, cfg.resume)
     print(f"Loaded checkpoint: {cfg.resume}")
 
     # ── Dataset ───────────────────────────────────────────────────────────────
@@ -143,8 +143,17 @@ def main():
     else:
         print(f"SDF mode: marching cubes at resolution {cli.resolution}^3")
 
+    # ── Determine which decoders to evaluate ─────────────────────────────────
+    has_pc = hasattr(model, 'pc_decoder') and model.pc_decoder is not None
+    eval_sdf = decoder_mode in ('sdf', 'both')
+    eval_pc  = decoder_mode == 'pc' or (decoder_mode == 'both' and has_pc)
+
+    if eval_pc and decoder_mode == 'both':
+        print(f"Both mode: evaluating SDF (marching cubes) AND PC decoder")
+
     # ── Evaluate ──────────────────────────────────────────────────────────────
-    chamfer_vals = []
+    sdf_chamfer_vals = []
+    pc_chamfer_vals  = []
     skipped = 0
     n_eval = min(len(dataset), cli.max_shapes) if cli.max_shapes else len(dataset)
 
@@ -158,18 +167,17 @@ def main():
         surface_normals = batch[4].to(device)  # [1, pc_size, 3]
 
         with torch.no_grad():
-            surface_enc = torch.cat([surface, surface_normals], dim=-1) if use_normals else surface
-            latent = model.encoder(surface_enc)   # [1, latent_dim]
+            latent = model_encode(model, surface, surface_normals, use_normals)
 
-        if decoder_mode == 'pc':
-            # Evaluate PC decoder output directly — no SDF involved
+        # PC decoder evaluation
+        if eval_pc:
             pc_out = model.pc_decoder(latent).squeeze(0).detach().cpu()
             pred_pts = pc_out[:, :3].numpy()  # [n_points, 3] (drop normals if surfel)
-            cd = chamfer(pred_pts, gt_pc)
-            chamfer_vals.append(cd)
-        else:
-            # sdf or both: extract mesh via marching cubes on the SDF decoder
-            sdf_vol = query_sdf_grid(model, latent[0], cli.resolution, device)
+            pc_chamfer_vals.append(chamfer(pred_pts, gt_pc))
+
+        # SDF decoder evaluation (marching cubes)
+        if eval_sdf:
+            sdf_vol = query_sdf_grid(model, latent, cli.resolution, device)
             mesh    = extract_mesh(sdf_vol, cli.resolution)
 
             if mesh is None or len(mesh.faces) == 0:
@@ -177,33 +185,35 @@ def main():
                 continue
 
             pred_pts = sample_mesh_points(mesh, cli.n_points)
-            cd = chamfer(pred_pts, gt_pc)
-            chamfer_vals.append(cd)
+            sdf_chamfer_vals.append(chamfer(pred_pts, gt_pc))
 
     # ── Report ────────────────────────────────────────────────────────────────
-    if not chamfer_vals:
-        print("No valid meshes extracted."); return
+    def _report(arr, mode_label, suffix):
+        if not arr:
+            print(f"No valid shapes for {mode_label}."); return
+        arr = np.array(arr)
+        results = {
+            'decoder_mode': mode_label,
+            'n_shapes':     len(arr),
+            'n_skipped':    skipped if 'mesh' in suffix else 0,
+            'chamfer_mean': float(arr.mean()),
+            'chamfer_median': float(np.median(arr)),
+            'chamfer_std':  float(arr.std()),
+            'resolution':   cli.resolution,
+            'n_points':     cli.n_points,
+            'split':        cli.split,
+            'checkpoint':   str(cfg.resume),
+        }
+        print(json.dumps(results, indent=2))
+        out_path = Path(cfg.output_dir) / f'eval_{suffix}_{cli.split}.json'
+        with open(out_path, 'w') as f:
+            json.dump(results, f, indent=2)
+        print(f"Saved to {out_path}")
 
-    arr = np.array(chamfer_vals)
-    suffix = 'pc' if decoder_mode == 'pc' else f'mesh_r{cli.resolution}'
-    results = {
-        'decoder_mode': decoder_mode,
-        'n_shapes':     len(arr),
-        'n_skipped':    skipped,
-        'chamfer_mean': float(arr.mean()),
-        'chamfer_median': float(np.median(arr)),
-        'chamfer_std':  float(arr.std()),
-        'resolution':   cli.resolution,
-        'n_points':     cli.n_points,
-        'split':        cli.split,
-        'checkpoint':   str(cfg.resume),
-    }
-    print(json.dumps(results, indent=2))
-
-    out_path = Path(cfg.output_dir) / f'eval_{suffix}_{cli.split}.json'
-    with open(out_path, 'w') as f:
-        json.dump(results, f, indent=2)
-    print(f"Saved to {out_path}")
+    if eval_sdf:
+        _report(sdf_chamfer_vals, decoder_mode, f'mesh_r{cli.resolution}')
+    if eval_pc:
+        _report(pc_chamfer_vals, 'pc', 'pc')
 
 
 if __name__ == '__main__':

@@ -89,13 +89,19 @@ class RectifiedFlow(nn.Module):
     """Rectified Flow wrapper: training loss + ODE sampling."""
 
     def __init__(self, latent_dim: int = 256, hidden_dim: int = 1024,
-                 n_layers: int = 6, time_dim: int = 256, dropout: float = 0.0):
+                 n_layers: int = 6, time_dim: int = 256, dropout: float = 0.0,
+                 logit_normal: bool = True):
         super().__init__()
         self.latent_dim = latent_dim
+        self.logit_normal = logit_normal
         self.velocity_net = VelocityMLP(
             latent_dim=latent_dim, hidden_dim=hidden_dim,
             n_layers=n_layers, time_dim=time_dim, dropout=dropout,
         )
+
+        # Zero-init final output layer for training stability
+        nn.init.zeros_(self.velocity_net.output_proj[-1].weight)
+        nn.init.zeros_(self.velocity_net.output_proj[-1].bias)
 
     def forward(self, data: torch.Tensor) -> dict:
         """Training forward: compute rectified flow loss.
@@ -109,7 +115,10 @@ class RectifiedFlow(nn.Module):
         device = data.device
 
         # Sample random timestep and noise
-        t = torch.rand(B, device=device)
+        if self.logit_normal:
+            t = torch.sigmoid(torch.randn(B, device=device))
+        else:
+            t = torch.rand(B, device=device)
         noise = torch.randn_like(data)
 
         # Linear interpolation: x_t = (1-t)*noise + t*data

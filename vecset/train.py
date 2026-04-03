@@ -45,6 +45,7 @@ def main(cfg):
     torch.backends.cudnn.allow_tf32 = True
 
     augment = getattr(cfg.data, 'augment', True)
+    occ_res = getattr(cfg.decoder, 'voxel_resolution', 0)
     dataset_train = ShapeNet(
         split='train',
         sdf_sampling=True, sdf_size=cfg.decoder.sdf_size,
@@ -53,6 +54,7 @@ def main(cfg):
         dataset_folder=cfg.data.folder,
         csv_path=cfg.data.train_csv,
         augment=augment,
+        occ_resolution=occ_res,
     )
     dataset_val = ShapeNet(
         split='val',
@@ -62,6 +64,7 @@ def main(cfg):
         dataset_folder=cfg.data.folder,
         csv_path=cfg.data.val_csv,
         augment=False,   # never augment val
+        occ_resolution=occ_res,
     )
     print(f"Train: {len(dataset_train)}  Val: {len(dataset_val)}")
 
@@ -94,7 +97,7 @@ def main(cfg):
         drop_last=False,
     )
 
-    model = model_registry.__dict__[cfg.model.arch](
+    model_kwargs = dict(
         pc_size=cfg.model.point_cloud_size,
         num_pc_points=cfg.decoder.num_pc_points,
         use_checkpoint=cfg.model.use_checkpoint,
@@ -107,8 +110,13 @@ def main(cfg):
         sdf_dropout=cfg.model.sdf_dropout,
         sdf_skip_layer=cfg.model.sdf_skip_layer,
         pc_hidden_dim=cfg.model.pc_hidden_dim,
-        pc_decoder_layers=getattr(cfg.decoder, 'pc_decoder_layers', 4),
+        voxel_resolution=getattr(cfg.decoder, 'voxel_resolution', 0),
+        voxel_base_channels=getattr(cfg.decoder, 'voxel_base_channels', 256),
     )
+    # pc_decoder_layers only used by VecSet cross-attn PC decoder
+    if 'xattn_pc' in cfg.model.arch:
+        model_kwargs['pc_decoder_layers'] = getattr(cfg.decoder, 'pc_decoder_layers', 4)
+    model = model_registry.__dict__[cfg.model.arch](**model_kwargs)
     model.to(device)
 
     n_parameters = sum(p.numel() for p in model.parameters() if p.requires_grad)

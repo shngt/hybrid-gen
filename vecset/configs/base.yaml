@@ -47,9 +47,14 @@ decoder:
   use_eikonal: true     # whether to compute eikonal regularization
   sdf_clamp: null       # clamp SDF pred+GT to [-delta, delta]; null = no clamping (DeepSDF: 0.1)
   use_consistency: false  # IGR-style consistency: f(p)^2 + lambda_normal*||n - grad_f/|grad_f|||^2
+  consistency_start_epoch: 0  # epoch at which consistency loss activates (0 = from start)
   lambda_normal: 0.01     # weight for normal alignment term in consistency loss
   bidirectional_consistency: false  # if true, consistency loss trains both SDF and PC decoders
   lambda_consistency: 1.0           # weight on cross-decoder consistency loss
+  # 3D CNN occupancy decoder
+  voxel_resolution: 0        # 0 = disabled; set to 32/64/128 to enable occupancy decoder
+  voxel_base_channels: 256   # base channel count in occupancy decoder (halved each upsample)
+  lambda_occ: 1.0            # weight on occupancy BCE loss
 
 # ── Data ──────────────────────────────────────────────────────────────────────
 data:
@@ -58,7 +63,7 @@ data:
   val_csv: null
   num_workers: 8
   pin_mem: false
-  augment: true    # random rotation + axis-flip; disable for canonical-frame models (PointNet, DeepSDF)
+  augment: false   # random rotation + axis-flip; disabled by default (breaks occupancy grids, PointNet/DeepSDF are canonical-frame)
 
 # ── Rectified Flow (used by train_flow.py) ───────────────────────────────────
 flow:

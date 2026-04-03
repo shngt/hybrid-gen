@@ -1,0 +1,45 @@
+model:
+  arch: pointnet_deepsdf
+  use_normals: true
+  point_cloud_size: 8192
+  latent_dim: 256
+  enc_dims: [64, 128, 1024]
+  enc_fc_dim: 512
+  sdf_hidden_dim: 512
+  n_sdf_layers: 8
+  sdf_dropout: 0.2
+  sdf_skip_layer: 4
+  pc_hidden_dim: 256
+
+decoder:
+  mode: both
+  lambda_pc: 1.0
+  use_eikonal: false
+  sdf_clamp: 0.1
+  # Cross-decoder consistency (SDF gradients ↔ PC normals), ramp schedule
+  use_consistency: true
+  consistency_start_epoch: 300
+  consistency_ramp_epochs: 700
+  lambda_normal: 0.1
+  bidirectional_consistency: true
+  lambda_consistency: 1.0
+  # 3D CNN occupancy decoder at 64³ resolution
+  voxel_resolution: 64
+  voxel_base_channels: 64
+  lambda_occ: 1.0
+
+train:
+  epochs: 1000
+  batch_size: 32
+  accum_iter: 2
+
+optimizer:
+  blr: 5.0e-4
+  weight_decay: 1.0e-4
+
+data:
+  folder: /mnt/LIVELAB_NAS/shashank/3d_joint_rep/data/shapenet_npz
+  augment: false
+
+output_dir: output/ae/pointnet_sdf_pc_occ_surfel_crosscons
+log_dir: output/ae/pointnet_sdf_pc_occ_surfel_crosscons

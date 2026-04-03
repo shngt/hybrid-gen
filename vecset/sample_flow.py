@@ -24,7 +24,7 @@ from utils.config import load_config
 import models as model_registry
 
 
-def create_grid(resolution=128, bound=0.5):
+def create_grid(resolution=128, bound=1.0):
     """Create a uniform 3D grid for marching cubes."""
     coords = torch.linspace(-bound, bound, resolution)
     xx, yy, zz = torch.meshgrid(coords, coords, coords, indexing='ij')
@@ -32,7 +32,7 @@ def create_grid(resolution=128, bound=0.5):
     return grid, resolution
 
 
-def extract_mesh(sdf_values, resolution, bound=0.5, level=0.0):
+def extract_mesh(sdf_values, resolution, bound=1.0, level=0.0):
     """Run marching cubes on an SDF grid."""
     sdf_grid = sdf_values.reshape(resolution, resolution, resolution).cpu().numpy()
     # mcubes expects inside < 0, so negate if needed (our SDF: inside < 0)
@@ -145,22 +145,30 @@ def main():
 
     with torch.no_grad():
         for i in range(args.n_samples):
+            torch.cuda.empty_cache()
             latent = latents[i:i+1]  # [1, D]
 
-            # SDF mesh via marching cubes
-            sdf_vals = ae_model.sdf_decoder(latent, grid.unsqueeze(0))  # [1, R^3]
+            # SDF mesh via marching cubes (chunked to avoid OOM)
+            chunk_size = 64**3  # ~260k points per chunk
+            sdf_chunks = []
+            for ci in range(0, grid.shape[0], chunk_size):
+                chunk = grid[ci:ci+chunk_size].unsqueeze(0)
+                sdf_chunks.append(ae_model.sdf_decoder(latent, chunk).cpu())
+            sdf_vals = torch.cat(sdf_chunks, dim=1)
             verts, faces = extract_mesh(sdf_vals[0], res)
 
             obj_path = os.path.join(args.output_dir, 'meshes', f'sample_{i:04d}.obj')
             mcubes.export_obj(verts, faces, obj_path)
 
-            # Point cloud from PC decoder
-            pc_pred = ae_model.pc_decoder(latent)  # [1, N, 3 or 6]
-            pc_xyz = pc_pred[0, :, :3].cpu().numpy()
-            np.save(os.path.join(args.output_dir, 'pointclouds', f'sample_{i:04d}.npy'), pc_xyz)
+            # Point cloud from PC decoder (if available)
+            has_pc = hasattr(ae_model, 'pc_decoder') and ae_model.pc_decoder is not None
+            if has_pc:
+                pc_pred = ae_model.pc_decoder(latent)  # [1, N, 3 or 6]
+                pc_xyz = pc_pred[0, :, :3].cpu().numpy()
+                np.save(os.path.join(args.output_dir, 'pointclouds', f'sample_{i:04d}.npy'), pc_xyz)
 
-            print(f"  [{i+1}/{args.n_samples}] mesh: {verts.shape[0]} verts, "
-                  f"pc: {pc_xyz.shape[0]} pts")
+            print(f"  [{i+1}/{args.n_samples}] mesh: {verts.shape[0]} verts"
+                  + (f", pc: {pc_xyz.shape[0]} pts" if has_pc else ""))
 
     print(f"Done! Outputs in {args.output_dir}/")
 

@@ -226,6 +226,7 @@ def main(cfg):
         n_layers=cfg.flow.n_layers,
         time_dim=cfg.flow.time_dim,
         dropout=cfg.flow.dropout,
+        logit_normal=getattr(cfg.flow, 'logit_normal', True),
     ).to(device)
 
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -255,6 +256,7 @@ def main(cfg):
 
     print(f"Training rectified flow for {cfg.train.epochs} epochs")
     start_time = time.time()
+    best_val_loss = float('inf')
 
     for epoch in range(start_epoch, cfg.train.epochs):
         # Update LR
@@ -271,7 +273,18 @@ def main(cfg):
         if loader_val is not None:
             val_stats = val_one_epoch(model, loader_val, device, epoch, log_writer)
 
-        # Save checkpoint
+        # Save best checkpoint by val loss
+        if val_stats and val_stats['loss'] < best_val_loss:
+            best_val_loss = val_stats['loss']
+            ckpt = {
+                'model': model.state_dict(),
+                'optimizer': optimizer.state_dict(),
+                'epoch': epoch,
+                'cfg': OmegaConf.to_container(cfg),
+            }
+            torch.save(ckpt, os.path.join(cfg.output_dir, 'checkpoint-best.pth'))
+
+        # Save periodic checkpoint
         if epoch % cfg.flow.save_every == 0 or epoch + 1 == cfg.train.epochs:
             ckpt = {
                 'model': model.state_dict(),

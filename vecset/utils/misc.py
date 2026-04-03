@@ -328,7 +328,19 @@ def load_model(args, model_without_ddp, optimizer, loss_scaler):
                 args.resume, map_location='cpu', check_hash=True)
         else:
             checkpoint = torch.load(args.resume, map_location='cpu', weights_only=False)
-        model_without_ddp.load_state_dict(checkpoint['model'])
+        state = checkpoint['model']
+        # Remap old encoder key names (conv1→convs.0 etc.)
+        if 'encoder.conv1.weight' in state:
+            remap = {}
+            for k, v in state.items():
+                nk = k
+                for i, old_i in enumerate(['1', '2', '3']):
+                    nk = nk.replace(f'encoder.conv{old_i}.', f'encoder.convs.{i}.')
+                    nk = nk.replace(f'encoder.bn{old_i}.', f'encoder.bns.{i}.')
+                nk = nk.replace('encoder.bn4.', 'encoder.bn_fc.')
+                remap[nk] = v
+            state = remap
+        model_without_ddp.load_state_dict(state)
         print("Resume checkpoint %s" % args.resume)
         if 'optimizer' in checkpoint and 'epoch' in checkpoint and not (hasattr(args, 'eval') and args.eval):
             optimizer.load_state_dict(checkpoint['optimizer'])

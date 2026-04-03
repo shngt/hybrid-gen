@@ -115,13 +115,102 @@ class PointCloudDecoder(nn.Module):
         return self.fc(latent).view(B, self.num_points, self.out_channels)
 
 
+# ── 3D CNN Occupancy Decoder ──────────────────────────────────────────────────
+
+class OccupancyDecoder3D(nn.Module):
+    """3D CNN decoder: latent → binary occupancy grid via transposed convolutions.
+
+    Architecture:
+        [B, latent_dim] → FC → [B, base_ch, 4, 4, 4]
+        → (ConvTranspose3d + BN + ReLU) × n_upsample → [B, 1, R, R, R]
+
+    forward() returns raw logits (no activation) for use with BCE-with-logits loss.
+    predict() returns sigmoid-activated occupancy probabilities.
+
+    The output grid uses (i, j, k) → (x, y, z) mapping: grid[b, 0, i, j, k]
+    = occupancy at coordinate (linspace(-1,1,R)[i], linspace(-1,1,R)[j], linspace(-1,1,R)[k]).
+
+    Use query_at_points() to sample the grid at arbitrary 3D coordinates
+    via trilinear interpolation (F.grid_sample).
+    """
+    def __init__(self, latent_dim: int = 256, resolution: int = 64,
+                 base_channels: int = 256):
+        super().__init__()
+        assert resolution >= 8 and (resolution & (resolution - 1)) == 0, \
+            f"resolution must be a power of 2 >= 8, got {resolution}"
+        self.resolution = resolution
+        n_upsample = int(math.log2(resolution)) - 2  # start from 4³
+
+        self.fc = nn.Linear(latent_dim, base_channels * 64)  # 4³ = 64
+        self.base_channels = base_channels
+
+        blocks = []
+        ch_in = base_channels
+        for i in range(n_upsample):
+            ch_out = max(ch_in // 2, 32)
+            if i == n_upsample - 1:
+                ch_out = 32  # ensure last block goes to 32
+            blocks.append(nn.Sequential(
+                nn.ConvTranspose3d(ch_in, ch_out, kernel_size=4, stride=2, padding=1),
+                nn.BatchNorm3d(ch_out),
+                nn.ReLU(inplace=True),
+            ))
+            ch_in = ch_out
+        self.blocks = nn.Sequential(*blocks)
+        self.to_occ = nn.Conv3d(ch_in, 1, kernel_size=1)
+
+    def forward(self, latent: torch.Tensor) -> torch.Tensor:
+        """Produce occupancy logits from latent.
+
+        Args:
+            latent: [B, latent_dim]
+        Returns:
+            logits: [B, 1, R, R, R] — raw logits (use with BCEWithLogitsLoss)
+        """
+        B = latent.shape[0]
+        x = self.fc(latent).view(B, self.base_channels, 4, 4, 4)
+        x = self.blocks(x)
+        return self.to_occ(x)
+
+    def predict(self, latent: torch.Tensor) -> torch.Tensor:
+        """Produce occupancy probabilities (sigmoid-activated).
+
+        Args:
+            latent: [B, latent_dim]
+        Returns:
+            occ_probs: [B, 1, R, R, R] — values in [0, 1]
+        """
+        return torch.sigmoid(self.forward(latent))
+
+    def query_at_points(self, occ_grid: torch.Tensor,
+                        points: torch.Tensor) -> torch.Tensor:
+        """Sample the occupancy grid at arbitrary 3D coordinates.
+
+        Uses trilinear interpolation via F.grid_sample.
+
+        Args:
+            occ_grid: [B, 1, R, R, R] — logits or probabilities
+            points:   [B, N, 3] coordinates in [-1, 1]³
+        Returns:
+            values: [B, N]
+        """
+        B, N, _ = points.shape
+        # grid_sample convention: last dim is (x_w, y_h, z_d) mapping to (W, H, D).
+        # Our grid convention: dim2=x, dim3=y, dim4=z. So we flip to (z, y, x).
+        grid = points[:, :, [2, 1, 0]].view(B, N, 1, 1, 3)
+        sampled = F.grid_sample(occ_grid, grid, align_corners=True,
+                                mode='bilinear', padding_mode='border')
+        return sampled.view(B, N)
+
+
 # ── Full Autoencoder ──────────────────────────────────────────────────────────
 
 class PointNetAutoEncoder(nn.Module):
-    """PointNet encoder + DeepSDF decoder + optional PC decoder.
+    """PointNet encoder + DeepSDF decoder + optional PC decoder + optional occupancy decoder.
 
     Compatible with engine_ae.py: forward(pc, queries) →
-        {'o': sdf_values [B, Q], 'pc': pc_pred [B, num_pc_points, 3 or 6]}
+        {'o': sdf_values [B, Q], 'pc': pc_pred [B, num_pc_points, 3 or 6],
+         'occ': occ_logits [B, 1, R, R, R] (if occupancy decoder present)}
     """
     def __init__(
         self,
@@ -139,6 +228,9 @@ class PointNetAutoEncoder(nn.Module):
         num_pc_points: int = 8192,
         # Surfel mode
         use_normals: bool = False,
+        # Occupancy decoder
+        voxel_resolution: int = 0,
+        voxel_base_channels: int = 256,
     ):
         super().__init__()
         in_channels  = 6 if use_normals else 3
@@ -158,6 +250,13 @@ class PointNetAutoEncoder(nn.Module):
             latent_dim=latent_dim, hidden_dim=pc_hidden_dim,
             num_points=num_pc_points, out_channels=out_channels,
         )
+        self.occ_decoder = (
+            OccupancyDecoder3D(latent_dim=latent_dim, resolution=voxel_resolution,
+                               base_channels=voxel_base_channels)
+            if voxel_resolution > 0 else None
+        )
+        # Backward compat: expose as voxel_decoder for eval scripts
+        self.voxel_decoder = self.occ_decoder
 
     def forward(self, pc: torch.Tensor, queries: torch.Tensor,
                 block_size: int = 100000) -> dict:
@@ -173,7 +272,11 @@ class PointNetAutoEncoder(nn.Module):
             o = self.sdf_decoder(latent, queries)
 
         pc_pred = self.pc_decoder(latent)
-        return {'o': o, 'pc': pc_pred, 'latent': latent}
+
+        result = {'o': o, 'pc': pc_pred, 'latent': latent}
+        if self.occ_decoder is not None:
+            result['occ'] = self.occ_decoder(latent)
+        return result
 
 
 # ── Factory function ─────────────────────────────────────────────────────────
@@ -181,7 +284,8 @@ class PointNetAutoEncoder(nn.Module):
 def pointnet_deepsdf(pc_size=8192, num_pc_points=8192, use_checkpoint=False,
                      use_normals=False, latent_dim=256, enc_dims=(64, 128, 1024),
                      enc_fc_dim=512, sdf_hidden_dim=512, n_sdf_layers=8,
-                     sdf_dropout=0.2, sdf_skip_layer=4, pc_hidden_dim=256):
+                     sdf_dropout=0.2, sdf_skip_layer=4, pc_hidden_dim=256,
+                     voxel_resolution=0, voxel_base_channels=256):
     """Fully configurable PointNet + DeepSDF autoencoder."""
     return PointNetAutoEncoder(
         latent_dim=latent_dim, enc_dims=tuple(enc_dims),
@@ -189,4 +293,6 @@ def pointnet_deepsdf(pc_size=8192, num_pc_points=8192, use_checkpoint=False,
         n_sdf_layers=n_sdf_layers, sdf_dropout=sdf_dropout,
         sdf_skip_layer=sdf_skip_layer, pc_hidden_dim=pc_hidden_dim,
         num_pc_points=num_pc_points, use_normals=use_normals,
+        voxel_resolution=voxel_resolution,
+        voxel_base_channels=voxel_base_channels,
     )

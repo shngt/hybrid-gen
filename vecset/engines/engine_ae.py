@@ -234,17 +234,30 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     use_eikonal      = args.decoder.use_eikonal
     sdf_clamp        = args.decoder.sdf_clamp
     use_consistency  = args.decoder.use_consistency
+    use_occ          = getattr(args.decoder, 'voxel_resolution', 0) > 0
+    lambda_occ       = getattr(args.decoder, 'lambda_occ', 1.0)
+    occ_criterion    = torch.nn.BCEWithLogitsLoss() if use_occ else None
+    consistency_start_epoch = getattr(args.decoder, 'consistency_start_epoch', 0)
+    consistency_ramp_epochs = getattr(args.decoder, 'consistency_ramp_epochs', 0)
+    # Only activate consistency loss once we've reached the start epoch
+    if use_consistency and epoch < consistency_start_epoch:
+        use_consistency = False
     lambda_normal    = args.decoder.lambda_normal
     use_normals      = args.model.use_normals
     bidirectional_consistency = getattr(args.decoder, 'bidirectional_consistency', False)
     lambda_consistency = getattr(args.decoder, 'lambda_consistency', 1.0)
+    # Gradual ramp: linearly increase lambda_consistency over ramp period
+    if use_consistency and consistency_ramp_epochs > 0:
+        epochs_since_start = epoch - consistency_start_epoch
+        if epochs_since_start < consistency_ramp_epochs:
+            lambda_consistency = lambda_consistency * (epochs_since_start / consistency_ramp_epochs)
 
     optimizer.zero_grad()
 
     if log_writer is not None:
         print('log_dir: {}'.format(log_writer.log_dir))
 
-    for data_iter_step, (points, labels, surface, gt_pc, surface_normals, gt_normals, _, _) in enumerate(
+    for data_iter_step, (points, labels, surface, gt_pc, surface_normals, gt_normals, _, _, occ_gt_grid) in enumerate(
             metric_logger.log_every(data_loader, print_freq, header)):
 
         if data_iter_step % accum_iter == 0:
@@ -257,6 +270,8 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
         gt_pc           = gt_pc.to(device, non_blocking=True)
         surface_normals = surface_normals.to(device, non_blocking=True)
         gt_normals      = gt_normals.to(device, non_blocking=True)
+        if use_occ:
+            occ_gt_grid = occ_gt_grid.to(device, non_blocking=True)
 
         # Build encoder input: xyz only, or xyz+normals (surfels)
         surface_enc = torch.cat([surface, surface_normals], dim=-1) if use_normals else surface
@@ -280,7 +295,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                     lambda_normal=lambda_normal,
                     use_normals=use_normals,
                 )
-            else:
+            else:  # pc or occ
                 points_all = torch.cat([points, surface.detach()], dim=1)
                 outputs    = model(surface_enc, points_all)
                 sdf_losses = {}
@@ -298,6 +313,13 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                     loss_normal_pc = None
                     loss_pc = loss_chamfer
 
+            # Occupancy decoder loss: dense BCE over full R³ grid
+            loss_occ = None
+            if use_occ and 'occ' in outputs:
+                occ_logits = outputs['occ']          # [B, 1, R, R, R]
+                occ_target = occ_gt_grid.unsqueeze(1) # [B, 1, R, R, R]
+                loss_occ = occ_criterion(occ_logits, occ_target)
+
             # Cross-decoder consistency: use predicted surfel normals
             # instead of GT normals to align SDF gradients with PC decoder
             cross_consistency_loss = None
@@ -308,7 +330,10 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                     bidirectional=bidirectional_consistency,
                 )
 
-            if decoder_mode == 'sdf':
+            if decoder_mode == 'occ':
+                assert loss_occ is not None, "occ mode requires voxel_resolution > 0"
+                loss = lambda_occ * loss_occ
+            elif decoder_mode == 'sdf':
                 loss = sdf_losses['sdf']
             elif decoder_mode == 'pc':
                 loss = loss_pc
@@ -318,6 +343,10 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                 loss = sdf_losses['sdf'] + lambda_pc * loss_pc
                 if cross_consistency_loss is not None:
                     loss = loss + lambda_consistency * cross_consistency_loss
+
+            # Add occ loss as auxiliary for non-occ-only modes
+            if decoder_mode != 'occ' and loss_occ is not None:
+                loss = loss + lambda_occ * loss_occ
 
         loss_value = loss.item()
         if not math.isfinite(loss_value):
@@ -350,6 +379,8 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
         if cross_consistency_loss is not None:
             metric_logger.update(loss_cross_consistency=cross_consistency_loss.item(),
                                  loss_cross_norm_align=cross_norm_align.item())
+        if loss_occ is not None:
+            metric_logger.update(loss_occ=loss_occ.item())
 
         max_lr = max(g["lr"] for g in optimizer.param_groups)
         metric_logger.update(lr=max_lr)
@@ -375,6 +406,8 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             if cross_consistency_loss is not None:
                 log_writer.add_scalar('train/loss_cross_consistency', cross_consistency_loss.item(), epoch_1000x)
                 log_writer.add_scalar('train/loss_cross_norm_align', cross_norm_align.item(), epoch_1000x)
+            if loss_occ is not None:
+                log_writer.add_scalar('train/loss_occ', loss_occ.item(), epoch_1000x)
 
     metric_logger.synchronize_between_processes()
     print("Averaged stats:", metric_logger)
@@ -395,8 +428,11 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     lambda_pc    = args.decoder.lambda_pc
     sdf_clamp    = args.decoder.sdf_clamp
     use_normals  = args.model.use_normals
+    use_occ      = getattr(args.decoder, 'voxel_resolution', 0) > 0
+    lambda_occ   = getattr(args.decoder, 'lambda_occ', 1.0)
+    occ_criterion = torch.nn.BCEWithLogitsLoss() if use_occ else None
 
-    for points, labels, surface, gt_pc, surface_normals, gt_normals, _, _ in metric_logger.log_every(
+    for points, labels, surface, gt_pc, surface_normals, gt_normals, _, _, occ_gt_grid in metric_logger.log_every(
             data_loader, print_freq, header):
 
         points          = points.to(device, non_blocking=True)
@@ -405,6 +441,8 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
         gt_pc           = gt_pc.to(device, non_blocking=True)
         surface_normals = surface_normals.to(device, non_blocking=True)
         gt_normals      = gt_normals.to(device, non_blocking=True)
+        if use_occ:
+            occ_gt_grid = occ_gt_grid.to(device, non_blocking=True)
 
         surface_enc = torch.cat([surface, surface_normals], dim=-1) if use_normals else surface
 
@@ -439,6 +477,16 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             loss_value += lambda_pc * loss_chamfer.item()
             metric_logger.update(loss_chamfer=loss_chamfer.item())
 
+        if use_occ and 'occ' in outputs:
+            occ_logits = outputs['occ']              # [B, 1, R, R, R]
+            occ_target = occ_gt_grid.unsqueeze(1)     # [B, 1, R, R, R]
+            loss_vx = occ_criterion(occ_logits, occ_target).item()
+            if decoder_mode == 'occ':
+                loss_value = lambda_occ * loss_vx
+            else:
+                loss_value += lambda_occ * loss_vx
+            metric_logger.update(loss_occ=loss_vx)
+
         metric_logger.update(loss=loss_value)
 
     metric_logger.synchronize_between_processes()
@@ -453,5 +501,7 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             log_writer.add_scalar('val/loss_surface', stats['loss_surface'], epoch)
         if 'loss_chamfer' in stats:
             log_writer.add_scalar('val/loss_chamfer', stats['loss_chamfer'], epoch)
+        if 'loss_occ' in stats:
+            log_writer.add_scalar('val/loss_occ', stats['loss_occ'], epoch)
 
     return stats
