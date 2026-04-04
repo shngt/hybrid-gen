@@ -43,8 +43,9 @@ def surfel_loss(pred_xyz: torch.Tensor, pred_normals: torch.Tensor,
                 n_subsample: int = 2048):
     """Bidirectional Chamfer (positions) + normal alignment at matched pairs.
 
-    Normal alignment: 1 - |cos(n_pred, n_gt)| at nearest-neighbour pairs,
-    bidirectional. Uses absolute cosine so flipped normals don't add loss.
+    Normal alignment: 1 - cos(n_pred, n_gt) at nearest-neighbour pairs,
+    bidirectional. Uses signed cosine so the decoder learns consistent
+    outward-facing normals (required for cross-decoder consistency loss).
 
     Returns: (loss_cd, loss_normal_align) — both scalar tensors.
     """
@@ -72,8 +73,8 @@ def surfel_loss(pred_xyz: torch.Tensor, pred_normals: torch.Tensor,
     gt_matched   = gather_normals(gt_normals.float(),   pred_nn_idx)
     pred_matched = gather_normals(pred_normals.float(), gt_nn_idx)
 
-    cos_pred = (pred_normals.float() * gt_matched).sum(-1).abs()    # [B, n]
-    cos_gt   = (gt_normals.float()   * pred_matched).sum(-1).abs()  # [B, m]
+    cos_pred = (pred_normals.float() * gt_matched).sum(-1)    # [B, n]
+    cos_gt   = (gt_normals.float()   * pred_matched).sum(-1)  # [B, m]
     loss_normal = (1 - cos_pred).mean() + (1 - cos_gt).mean()
 
     return loss_cd, loss_normal

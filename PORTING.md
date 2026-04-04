@@ -14,8 +14,9 @@ Dependencies: `torch`, `torchvision`, `numpy`, `trimesh`, `scikit-image`, `omega
 ## 2. Data
 
 - **Preprocessed NPZ files**: `../data/shapenet_npz/03001627/<model_id>.npz`
-  - Keys: `vol_points`, `vol_sdf`, `near_points`, `near_sdf`, `surface_points`, `surface_normals`
-  - Occ grids already precomputed: `occ_grid_64` (all shapes), `occ_grid_128` (all 4134 shapes)
+  - Keys: `vol_points`, `vol_sdf`, `near_points`, `near_sdf`, `surface_points`, `surface_normals`, `occ_grid_64`, `occ_grid_128`
+  - Occ grids are embedded inside each NPZ file (all 4134 shapes). The standalone `occ_grids/` folder (168 .npy files) is unused leftover — skip it.
+  - **Important**: Existing occ grids were computed using a KD-tree approximation (nearest vol_point). To recompute with exact mesh-based SDF, run `--patch_occ` (see §9).
 - **CSVs**: `../data/shapenet_npz/shapenet_train.csv`, `shapenet_val.csv`
 - **Important**: Update `data.folder` in configs or pass as override to match the new machine's path
 
@@ -66,7 +67,7 @@ All use PointNet encoder with 256-dim latent unless noted.
 | `pointnet_pc` | 500 | PC only | no | no | checkpoint-499.pth |
 | `pointnet_pc_1k` | 501 | PC only | no | no | checkpoint-499.pth |
 | `pointnet_both` | 1000 | SDF+PC | no | no | checkpoint-999.pth |
-| `pointnet_both_surfel_1k` | 500 | SDF+PC | yes | no | checkpoint-499.pth |
+| `pointnet_both_surfel_1k_fresh` | IN PROGRESS | SDF+PC | yes | no | — (training from scratch, 1000ep) |
 | `pointnet_both_surfel_crosscons_ramp` | 1000 | SDF+PC | yes | ramp (start=300, ramp=700) | checkpoint-999.pth |
 | `pointnet_both_surfel_crosscons_unified` | 1000 | SDF+PC | yes | from epoch 0 | checkpoint-999.pth |
 | `pointnet_both_surfel_then_crosscons` | 500 | SDF+PC | yes | after pretrain | checkpoint-499.pth |
@@ -151,7 +152,23 @@ python analyze_per_shape.py   # outputs per_shape_chamfer.csv
 python analyze_hardness.py    # outputs analysis/ with plots and LaTeX
 ```
 
-## 9. Training Commands (for new machine)
+## 9. Data Repatching (recommended before training occ models)
+
+The existing occ grids in the NPZ files were computed with a KD-tree nearest-neighbor approximation. To recompute with exact mesh-based signed distance:
+
+```bash
+python preprocess_shapenet.py \
+    --shapenet_root /path/to/ShapeNetCore \
+    --output_dir /path/to/shapenet_npz \
+    --category 03001627 \
+    --patch_occ \
+    --occ_resolutions 64 128 \
+    --num_workers 8
+```
+
+This loads each original mesh, makes it watertight, normalizes, queries `pcu.signed_distance_to_mesh` on regular grids, and overwrites the `occ_grid_64`/`occ_grid_128` keys in each NPZ.
+
+## 10. Training Commands (for new machine)
 
 ```bash
 DATA=/path/to/shapenet_npz
@@ -179,7 +196,7 @@ python train.py configs/vecset_both_xattn_pc.yaml \
     resume=output/ae/vecset_both_xattn_pc_noaug/checkpoint-10.pth
 ```
 
-## 10. Research Questions Still Open
+## 11. Research Questions Still Open
 
 1. **Does the occ decoder (base_ch=64) add complementary signal?** — The old base_ch=256 overfitted. Need to train and evaluate with reduced capacity.
 2. **Does VecSet benefit from joint training?** — The noaug retraining is in progress; previous run with augmentation was inconclusive (terrible SDF eval).
@@ -187,7 +204,7 @@ python train.py configs/vecset_both_xattn_pc.yaml \
 4. **Can 128³ occ grids help?** — Data is precomputed. Need to train with `voxel_resolution: 128`, likely with batch_size=8-16 due to memory (128³ activations ~256MB/sample at 32ch).
 5. **Cross-consistency reduces catastrophic failures** — `crosscons_unified` cuts CD>50 shapes from 55 to 12, but slightly hurts median. Is this a worthwhile tradeoff?
 
-## 11. File Transfer Checklist
+## 12. File Transfer Checklist
 
 To port to the new machine, copy:
 - [ ] `VecSetX/vecset/` — entire code directory (includes uncommitted changes)

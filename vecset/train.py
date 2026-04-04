@@ -165,7 +165,8 @@ def main(cfg):
             args=cfg,
         )
 
-        if cfg.output_dir and (epoch % 5 == 0 or epoch + 1 == cfg.train.epochs):
+        save_every = getattr(cfg.train, 'save_every', 50)
+        if cfg.output_dir and (epoch % save_every == 0 or epoch + 1 == cfg.train.epochs):
             misc.save_model(
                 args=cfg, epoch=epoch,
                 model=model, model_without_ddp=model_without_ddp,
