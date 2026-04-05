@@ -14,6 +14,7 @@ vecset/output/
 vecset/README
 eval.py
 extensions/
+*.log
 
 # Training orchestration logs (machine-specific)
 *.out
