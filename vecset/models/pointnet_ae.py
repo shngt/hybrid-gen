@@ -203,6 +203,99 @@ class OccupancyDecoder3D(nn.Module):
         return sampled.view(B, N)
 
 
+# ── FiLM Occupancy Decoder ───────────────────────────────────────────────────
+
+class OccGridDecoderFiLM(nn.Module):
+    """Learned constant grid + FiLM conditioning → 64³ occupancy via ConvTranspose3D.
+
+    Architecture:
+        constant: learnable parameter [1, C, 4, 4, 4]
+        FiLM MLP: latent → (scale, shift) per channel → modulate constant
+        4× ConvTranspose3d(stride=2): 4³ → 8³ → 16³ → 32³ → 64³
+        Final Conv3d(1): logits
+
+    forward() returns raw logits for BCEWithLogitsLoss.
+    predict() returns sigmoid probabilities.
+    """
+    def __init__(self, latent_dim: int = 256, base_channels: int = 64):
+        super().__init__()
+        C = base_channels
+        self.constant = nn.Parameter(torch.randn(1, C, 4, 4, 4) * 0.02)
+
+        # FiLM: predict per-channel scale and shift from latent
+        self.film_mlp = nn.Sequential(
+            nn.Linear(latent_dim, latent_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(latent_dim, 2 * C),
+        )
+
+        # Upsample stack: 4³ → 8³ → 16³ → 32³ → 64³
+        ch = [C, C, C // 2, C // 4, C // 8]
+        blocks = []
+        for i in range(4):
+            blocks.append(nn.Sequential(
+                nn.ConvTranspose3d(ch[i], ch[i + 1], kernel_size=4, stride=2, padding=1),
+                nn.BatchNorm3d(ch[i + 1]),
+                nn.ReLU(inplace=True),
+            ))
+        self.blocks = nn.Sequential(*blocks)
+        self.to_occ = nn.Conv3d(ch[-1], 1, kernel_size=1)
+
+    def forward(self, latent: torch.Tensor) -> torch.Tensor:
+        B = latent.shape[0]
+        film = self.film_mlp(latent)  # [B, 2*C]
+        C = self.constant.shape[1]
+        scale = film[:, :C].view(B, C, 1, 1, 1)
+        shift = film[:, C:].view(B, C, 1, 1, 1)
+        x = self.constant.expand(B, -1, -1, -1, -1) * (1 + scale) + shift
+        x = self.blocks(x)
+        return self.to_occ(x)  # [B, 1, 64, 64, 64]
+
+    def predict(self, latent: torch.Tensor) -> torch.Tensor:
+        return torch.sigmoid(self.forward(latent))
+
+
+# ── DCGAN-style Occupancy Decoder ────────────────────────────────────────────
+
+class OccGridDecoderDCGAN(nn.Module):
+    """DCGAN-style decoder: FC reshape → ConvTranspose3D stack → 64³ occupancy.
+
+    Architecture:
+        FC: latent → (C_base * 4³), reshape to [B, C_base, 4, 4, 4]
+        4× ConvTranspose3d(stride=2): 4³ → 8³ → 16³ → 32³ → 64³
+        Final Conv3d(1): logits
+
+    forward() returns raw logits for BCEWithLogitsLoss.
+    predict() returns sigmoid probabilities.
+    """
+    def __init__(self, latent_dim: int = 256, base_channels: int = 64):
+        super().__init__()
+        C = base_channels
+        self.base_channels = C
+        self.fc = nn.Linear(latent_dim, C * 4 * 4 * 4)
+
+        # Upsample stack: 4³ → 8³ → 16³ → 32³ → 64³
+        ch = [C, C, C // 2, C // 4, C // 8]
+        blocks = []
+        for i in range(4):
+            blocks.append(nn.Sequential(
+                nn.ConvTranspose3d(ch[i], ch[i + 1], kernel_size=4, stride=2, padding=1),
+                nn.BatchNorm3d(ch[i + 1]),
+                nn.ReLU(inplace=True),
+            ))
+        self.blocks = nn.Sequential(*blocks)
+        self.to_occ = nn.Conv3d(ch[-1], 1, kernel_size=1)
+
+    def forward(self, latent: torch.Tensor) -> torch.Tensor:
+        B = latent.shape[0]
+        x = self.fc(latent).view(B, self.base_channels, 4, 4, 4)
+        x = self.blocks(x)
+        return self.to_occ(x)  # [B, 1, 64, 64, 64]
+
+    def predict(self, latent: torch.Tensor) -> torch.Tensor:
+        return torch.sigmoid(self.forward(latent))
+
+
 # ── Full Autoencoder ──────────────────────────────────────────────────────────
 
 class PointNetAutoEncoder(nn.Module):
@@ -231,6 +324,7 @@ class PointNetAutoEncoder(nn.Module):
         # Occupancy decoder
         voxel_resolution: int = 0,
         voxel_base_channels: int = 256,
+        occ_decoder_type: str = 'none',
     ):
         super().__init__()
         in_channels  = 6 if use_normals else 3
@@ -250,11 +344,20 @@ class PointNetAutoEncoder(nn.Module):
             latent_dim=latent_dim, hidden_dim=pc_hidden_dim,
             num_points=num_pc_points, out_channels=out_channels,
         )
-        self.occ_decoder = (
-            OccupancyDecoder3D(latent_dim=latent_dim, resolution=voxel_resolution,
-                               base_channels=voxel_base_channels)
-            if voxel_resolution > 0 else None
-        )
+
+        # Occupancy decoder selection
+        if occ_decoder_type == 'film':
+            self.occ_decoder = OccGridDecoderFiLM(
+                latent_dim=latent_dim, base_channels=voxel_base_channels)
+        elif occ_decoder_type == 'dcgan':
+            self.occ_decoder = OccGridDecoderDCGAN(
+                latent_dim=latent_dim, base_channels=voxel_base_channels)
+        elif voxel_resolution > 0 and occ_decoder_type in ('none', 'legacy'):
+            self.occ_decoder = OccupancyDecoder3D(
+                latent_dim=latent_dim, resolution=voxel_resolution,
+                base_channels=voxel_base_channels)
+        else:
+            self.occ_decoder = None
         # Backward compat: expose as voxel_decoder for eval scripts
         self.voxel_decoder = self.occ_decoder
 
@@ -285,7 +388,8 @@ def pointnet_deepsdf(pc_size=8192, num_pc_points=8192, use_checkpoint=False,
                      use_normals=False, latent_dim=256, enc_dims=(64, 128, 1024),
                      enc_fc_dim=512, sdf_hidden_dim=512, n_sdf_layers=8,
                      sdf_dropout=0.2, sdf_skip_layer=4, pc_hidden_dim=256,
-                     voxel_resolution=0, voxel_base_channels=256):
+                     voxel_resolution=0, voxel_base_channels=256,
+                     occ_decoder_type='none'):
     """Fully configurable PointNet + DeepSDF autoencoder."""
     return PointNetAutoEncoder(
         latent_dim=latent_dim, enc_dims=tuple(enc_dims),
@@ -295,4 +399,5 @@ def pointnet_deepsdf(pc_size=8192, num_pc_points=8192, use_checkpoint=False,
         num_pc_points=num_pc_points, use_normals=use_normals,
         voxel_resolution=voxel_resolution,
         voxel_base_channels=voxel_base_channels,
+        occ_decoder_type=occ_decoder_type,
     )

@@ -75,21 +75,19 @@ def main():
     print(f"Evaluating {cli.split} split — {len(dataset)} shapes, "
           f"grid {cli.resolution}^3, {cli.n_points} surface pts")
 
-    decoder_mode = cfg.decoder.mode
+    active       = set(cfg.decoder.active)
     use_normals  = cfg.model.use_normals
-    print(f"Decoder mode: {decoder_mode}, use_normals: {use_normals}")
-    if decoder_mode == 'pc':
-        print("PC-only mode: evaluating point cloud decoder directly (no marching cubes)")
-    else:
-        print(f"SDF mode: marching cubes at resolution {cli.resolution}^3")
+    print(f"Active decoders: {sorted(active)}, use_normals: {use_normals}")
 
     # ── Determine which decoders to evaluate ─────────────────────────────────
-    has_pc = hasattr(model, 'pc_decoder') and model.pc_decoder is not None
-    eval_sdf = decoder_mode in ('sdf', 'both')
-    eval_pc  = decoder_mode == 'pc' or (decoder_mode == 'both' and has_pc)
+    has_pc   = hasattr(model, 'pc_decoder') and model.pc_decoder is not None
+    eval_sdf = 'sdf' in active
+    eval_pc  = 'pc' in active and has_pc
 
-    if eval_pc and decoder_mode == 'both':
-        print(f"Both mode: evaluating SDF (marching cubes) AND PC decoder")
+    if eval_sdf:
+        print(f"SDF: marching cubes at resolution {cli.resolution}^3")
+    if eval_pc:
+        print(f"PC: evaluating point cloud decoder directly")
 
     # ── Evaluate ──────────────────────────────────────────────────────────────
     sdf_chamfer_vals = []
@@ -151,7 +149,7 @@ def main():
         print(f"Saved to {out_path}")
 
     if eval_sdf:
-        _report(sdf_chamfer_vals, decoder_mode, f'mesh_r{cli.resolution}')
+        _report(sdf_chamfer_vals, 'sdf', f'mesh_r{cli.resolution}')
     if eval_pc:
         _report(pc_chamfer_vals, 'pc', 'pc')
 

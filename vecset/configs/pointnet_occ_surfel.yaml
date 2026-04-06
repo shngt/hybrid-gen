@@ -12,7 +12,7 @@ model:
   pc_hidden_dim: 256
 
 decoder:
-  mode: occ
+  active: [occ]
   use_eikonal: false
   use_consistency: false
   # 3D CNN occupancy decoder at 64³ resolution

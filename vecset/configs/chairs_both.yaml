@@ -1,5 +1,5 @@
 decoder:
-  mode: both
+  active: [sdf, pc]
   lambda_pc: 1.0
 train:
   batch_size: 4

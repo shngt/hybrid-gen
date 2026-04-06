@@ -61,9 +61,9 @@ def main():
         num_workers=4, drop_last=False)
 
     use_normals = cfg.model.use_normals
-    decoder_mode = cfg.decoder.mode
+    active = set(cfg.decoder.active)
     print(f"Evaluating first {N_SHAPES} val shapes | "
-          f"decoder_mode={decoder_mode} | use_normals={use_normals} | "
+          f"active={sorted(active)} | use_normals={use_normals} | "
           f"resolution={RESOLUTION}")
 
     # ── Per-shape evaluation ──────────────────────────────────────────────────

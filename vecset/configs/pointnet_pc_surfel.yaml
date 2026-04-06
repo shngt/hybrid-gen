@@ -12,7 +12,7 @@ model:
   pc_hidden_dim: 256
 
 decoder:
-  mode: pc
+  active: [pc]
   use_eikonal: false
   use_consistency: false
   lambda_pc: 1.0

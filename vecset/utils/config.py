@@ -6,11 +6,26 @@ Usage:
 
 Overrides use dot notation matching the YAML structure:
     train.epochs=100        optimizer.blr=2e-4      model.use_checkpoint=false
-    decoder.mode=pc         decoder.lambda_pc=2.0   data.folder=/path/to/data
+    decoder.active=[sdf,pc] decoder.lambda_pc=2.0   data.folder=/path/to/data
 """
 
 from pathlib import Path
 from omegaconf import OmegaConf
+
+
+# Backward compat: convert old decoder.mode string to decoder.active list
+_MODE_TO_ACTIVE = {
+    'sdf':  ['sdf'],
+    'pc':   ['pc'],
+    'both': ['sdf', 'pc'],
+    'occ':  ['occ'],
+}
+
+
+def _migrate_decoder_mode(cfg):
+    """Convert legacy decoder.mode to decoder.active if needed."""
+    if hasattr(cfg.decoder, 'mode') and cfg.decoder.mode in _MODE_TO_ACTIVE:
+        OmegaConf.update(cfg, 'decoder.active', _MODE_TO_ACTIVE[cfg.decoder.mode])
 
 
 def load_config(config_path: str, overrides: list = None) -> OmegaConf:
@@ -25,6 +40,7 @@ def load_config(config_path: str, overrides: list = None) -> OmegaConf:
     cfg = OmegaConf.merge(cfg, OmegaConf.load(config_path))
     if overrides:
         cfg = OmegaConf.merge(cfg, OmegaConf.from_dotlist(overrides))
+    _migrate_decoder_mode(cfg)
     return cfg
 
 

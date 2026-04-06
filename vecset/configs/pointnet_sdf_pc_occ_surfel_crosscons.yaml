@@ -12,7 +12,7 @@ model:
   pc_hidden_dim: 256
 
 decoder:
-  mode: both
+  active: [sdf, pc, occ]
   lambda_pc: 1.0
   use_eikonal: false
   sdf_clamp: 0.1

@@ -1,4 +1,4 @@
 decoder:
-  mode: pc
+  active: [pc]
 output_dir: output/ae/chairs_pc
 log_dir: output/ae/chairs_pc

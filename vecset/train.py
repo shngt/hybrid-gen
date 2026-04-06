@@ -125,7 +125,7 @@ def main(cfg):
     eff_batch_size = cfg.train.batch_size * cfg.train.accum_iter * misc.get_world_size()
     OmegaConf.update(cfg, 'lr', cfg.optimizer.blr * eff_batch_size / 256)
     print(f"base lr: {cfg.optimizer.blr:.2e}  actual lr: {cfg.lr:.2e}  eff batch: {eff_batch_size}")
-    print(f"decoder.mode={cfg.decoder.mode}  decoder.lambda_pc={cfg.decoder.lambda_pc}")
+    print(f"decoder.active={list(cfg.decoder.active)}  decoder.lambda_pc={cfg.decoder.lambda_pc}")
 
     if cfg.distributed:
         model = torch.nn.parallel.DistributedDataParallel(

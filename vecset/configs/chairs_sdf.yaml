@@ -1,5 +1,5 @@
 decoder:
-  mode: sdf
+  active: [sdf]
 train:
   batch_size: 4
   accum_iter: 16

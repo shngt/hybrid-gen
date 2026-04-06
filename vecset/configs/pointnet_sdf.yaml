@@ -12,7 +12,7 @@ model:
   sdf_skip_layer: 4
   pc_hidden_dim: 256
 decoder:
-  mode: sdf
+  active: [sdf]
   lambda_pc: 1.0
   use_eikonal: false
   use_consistency: false

@@ -31,7 +31,7 @@ model:
 
 # ── Decoder ───────────────────────────────────────────────────────────────────
 decoder:
-  mode: sdf             # sdf | pc | both
+  active: [sdf]         # list of active decoders: any subset of [sdf, pc, occ]
   # SDF loss weights
   lambda_near: 10.0     # weight on near-surface SDF points (vs vol points at weight 1)
   lambda_eikonal: 0.001 # weight on eikonal regularization term
@@ -52,8 +52,9 @@ decoder:
   bidirectional_consistency: false  # if true, consistency loss trains both SDF and PC decoders
   lambda_consistency: 1.0           # weight on cross-decoder consistency loss
   # 3D CNN occupancy decoder
-  voxel_resolution: 0        # 0 = disabled; set to 32/64/128 to enable occupancy decoder
+  voxel_resolution: 0        # 0 = disabled; set to 32/64/128 to enable legacy occupancy decoder
   voxel_base_channels: 256   # base channel count in occupancy decoder (halved each upsample)
+  occ_decoder_type: none     # none | film | dcgan | legacy — selects occupancy decoder variant
   lambda_occ: 1.0            # weight on occupancy BCE loss
 
 # ── Data ──────────────────────────────────────────────────────────────────────

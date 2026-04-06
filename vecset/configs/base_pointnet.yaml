@@ -21,7 +21,7 @@ optimizer:
   weight_decay: 1.0e-4
 
 decoder:
-  mode: sdf
+  active: [sdf]
   lambda_pc: 1.0
   num_pc_points: 8192
   gt_pc_size: 8192

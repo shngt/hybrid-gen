@@ -226,7 +226,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     print_freq = 20
 
     accum_iter       = args.train.accum_iter
-    decoder_mode     = args.decoder.mode
+    active           = set(args.decoder.active)
     lambda_near      = args.decoder.lambda_near
     lambda_eikonal   = args.decoder.lambda_eikonal
     n_vol            = args.decoder.n_vol
@@ -279,7 +279,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
 
         with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=False):
 
-            if decoder_mode in ('sdf', 'both'):
+            if 'sdf' in active:
                 if use_eikonal:
                     points = points.requires_grad_(True)
                 points_all, surface_for_norm = _build_sdf_inputs(
@@ -296,12 +296,12 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                     lambda_normal=lambda_normal,
                     use_normals=use_normals,
                 )
-            else:  # pc or occ
+            else:
                 points_all = torch.cat([points, surface.detach()], dim=1)
                 outputs    = model(surface_enc, points_all)
                 sdf_losses = {}
 
-            if decoder_mode in ('pc', 'both'):
+            if 'pc' in active:
                 pc_pred = outputs['pc']
                 if use_normals:
                     pc_normals = F.normalize(pc_pred[:, :, 3:], dim=-1)
@@ -316,7 +316,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
 
             # Occupancy decoder loss: dense BCE over full R³ grid
             loss_occ = None
-            if use_occ and 'occ' in outputs:
+            if 'occ' in active and use_occ and 'occ' in outputs:
                 occ_logits = outputs['occ']          # [B, 1, R, R, R]
                 occ_target = occ_gt_grid.unsqueeze(1) # [B, 1, R, R, R]
                 loss_occ = occ_criterion(occ_logits, occ_target)
@@ -324,30 +324,23 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             # Cross-decoder consistency: use predicted surfel normals
             # instead of GT normals to align SDF gradients with PC decoder
             cross_consistency_loss = None
-            if use_consistency and use_normals and decoder_mode in ('pc', 'both'):
+            if use_consistency and use_normals and 'pc' in active and 'sdf' in active:
                 cross_consistency_loss, cross_norm_align = cross_decoder_consistency(
                     model, outputs['latent'], outputs['pc'],
                     lambda_normal=lambda_normal,
                     bidirectional=bidirectional_consistency,
                 )
 
-            if decoder_mode == 'occ':
-                assert loss_occ is not None, "occ mode requires voxel_resolution > 0"
-                loss = lambda_occ * loss_occ
-            elif decoder_mode == 'sdf':
+            # Assemble total loss from active decoders
+            loss = None
+            if 'sdf' in active:
                 loss = sdf_losses['sdf']
-            elif decoder_mode == 'pc':
-                loss = loss_pc
-                if cross_consistency_loss is not None:
-                    loss = loss + lambda_consistency * cross_consistency_loss
-            else:  # both
-                loss = sdf_losses['sdf'] + lambda_pc * loss_pc
-                if cross_consistency_loss is not None:
-                    loss = loss + lambda_consistency * cross_consistency_loss
-
-            # Add occ loss as auxiliary for non-occ-only modes
-            if decoder_mode != 'occ' and loss_occ is not None:
-                loss = loss + lambda_occ * loss_occ
+            if 'pc' in active:
+                loss = loss_pc if loss is None else loss + lambda_pc * loss_pc
+            if loss_occ is not None:
+                loss = lambda_occ * loss_occ if loss is None else loss + lambda_occ * loss_occ
+            if cross_consistency_loss is not None:
+                loss = loss + lambda_consistency * cross_consistency_loss
 
         loss_value = loss.item()
         if not math.isfinite(loss_value):
@@ -373,7 +366,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             if 'consistency' in sdf_losses:
                 metric_logger.update(loss_consistency=sdf_losses['consistency'].item(),
                                      loss_norm_align=sdf_losses['norm_align'].item())
-        if decoder_mode in ('pc', 'both'):
+        if 'pc' in active:
             metric_logger.update(loss_chamfer=loss_chamfer.item())
             if use_normals and loss_normal_pc is not None:
                 metric_logger.update(loss_normal_pc=loss_normal_pc.item())
@@ -400,7 +393,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                 if 'consistency' in sdf_losses:
                     log_writer.add_scalar('train/loss_consistency', sdf_losses['consistency'].item(), epoch_1000x)
                     log_writer.add_scalar('train/loss_norm_align',  sdf_losses['norm_align'].item(),  epoch_1000x)
-            if decoder_mode in ('pc', 'both'):
+            if 'pc' in active:
                 log_writer.add_scalar('train/loss_chamfer', loss_chamfer.item(), epoch_1000x)
                 if use_normals and loss_normal_pc is not None:
                     log_writer.add_scalar('train/loss_normal_pc', loss_normal_pc.item(), epoch_1000x)
@@ -425,7 +418,7 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     header = 'Val Epoch: [{}]'.format(epoch)
     print_freq = 20
 
-    decoder_mode = args.decoder.mode
+    active       = set(args.decoder.active)
     lambda_pc    = args.decoder.lambda_pc
     sdf_clamp    = args.decoder.sdf_clamp
     use_normals  = args.model.use_normals
@@ -454,7 +447,7 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
 
         loss_value = 0.0
 
-        if decoder_mode in ('sdf', 'both'):
+        if 'sdf' in active:
             output = outputs['o']
             out_near, gt_near = output[:, :n_query], labels[:, :n_query]
             if sdf_clamp is not None:
@@ -466,7 +459,7 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             metric_logger.update(loss_near=loss_near.item(),
                                  loss_surface=loss_surface.item())
 
-        if decoder_mode in ('pc', 'both'):
+        if 'pc' in active:
             pc_pred = outputs['pc']
             if use_normals:
                 pc_normals = F.normalize(pc_pred[:, :, 3:], dim=-1)
@@ -478,14 +471,11 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             loss_value += lambda_pc * loss_chamfer.item()
             metric_logger.update(loss_chamfer=loss_chamfer.item())
 
-        if use_occ and 'occ' in outputs:
+        if 'occ' in active and use_occ and 'occ' in outputs:
             occ_logits = outputs['occ']              # [B, 1, R, R, R]
             occ_target = occ_gt_grid.unsqueeze(1)     # [B, 1, R, R, R]
             loss_vx = occ_criterion(occ_logits, occ_target).item()
-            if decoder_mode == 'occ':
-                loss_value = lambda_occ * loss_vx
-            else:
-                loss_value += lambda_occ * loss_vx
+            loss_value += lambda_occ * loss_vx
             metric_logger.update(loss_occ=loss_vx)
 
         metric_logger.update(loss=loss_value)
