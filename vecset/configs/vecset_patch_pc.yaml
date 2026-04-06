@@ -1,0 +1,23 @@
+model:
+  arch: point_vec512x16_dim512_depth8_nb_patch_pc
+  point_cloud_size: 8192
+  use_checkpoint: true
+  use_normals: false
+decoder:
+  mode: pc
+  use_eikonal: false
+  use_consistency: false
+  pc_decoder_layers: 2
+  num_pc_points: 8192
+  gt_pc_size: 8192
+train:
+  epochs: 5000
+  batch_size: 32
+  accum_iter: 2
+optimizer:
+  blr: 2.0e-5
+  weight_decay: 0.005
+data:
+  augment: false
+output_dir: output/ae/vecset_patch_pc
+log_dir: output/ae/vecset_patch_pc

@@ -1,83 +1,43 @@
 # VecSetX — Joint SDF + Point Cloud Latent Study
 
 ## Goal
-Investigate whether jointly training an SDF decoder and a point cloud decoder on
-the same shared latent representation produces a richer latent than either decoder
-alone. Three ablations on ShapeNet chairs:
-- `sdf`  — SDF decoder only (baseline)
-- `pc`   — Point cloud (Chamfer) decoder only
-- `both` — Both decoders, joint loss, shared encoder/latent
+Joint SDF + PC decoder training on a shared latent for ShapeNet chairs.
+Ablations: decoder combos (SDF/PC/both/+occ), input (xyz vs surfel), consistency loss, architectures (PointNet/DeepSDF, VecSet transformer).
 
 ## Environment
 ```bash
-conda activate vecset   # Python 3.11, PyTorch 2.6+cu124, SDPA (not flash-attn)
-cd VecSetX/vecset
+conda activate vecset && cd vecset   # Python 3.11, PyTorch 2.6+cu124, SDPA
+pip install -e .                     # editable install (needed once, enables imports from subdirs)
 ```
 
 ## Data
-- **Raw meshes**: `../data/ShapeNetCore/03001627/` (6,778 chair models)
-- **Preprocessed .npz**: `../data/shapenet_npz/03001627/<model_id>.npz`
-  - `vol_points` (250k×3), `vol_sdf` (250k)
-  - `near_points` (250k×3), `near_sdf` (250k)
-  - `surface_points` (125k×3)
-- **CSVs**: `../data/shapenet_npz/shapenet_train.csv`, `shapenet_val.csv`
-
-### Re-running preprocessing (if needed)
-```bash
-cd .. && python preprocess_shapenet.py \
-    --shapenet_root data/ShapeNetCore \
-    --output_dir data/shapenet_npz \
-    --category 03001627 --num_workers 8
-```
-
-## Architecture
-```
-surface_points [B, 8192, 3]  (encoder input)
-    └─ PointEmbed → cross-attention
-         └─ NormalizedBottleneck (1024 latents × 16D)
-              └─ 24× Transformer self-attention blocks
-                   ├─ SDF Decoder:  cross-attn on query points → SDF values [B, Q]
-                   └─ PC Decoder:   global avg pool → FC(1024→2048→8192×3) → [B, 8192, 3]
-
-Training loss:
-  sdf  mode: L1_vol + 10×L1_near + 0.001×eikonal + L1_surface
-  pc   mode: Chamfer(pred_pc, gt_pc)         [subsampled to 2048 pts/side]
-  both mode: sdf_loss + lambda_pc × chamfer_loss
-```
+- Preprocessed `.npz`: `../data/shapenet_npz/03001627/<model_id>.npz`
+- Splits: `../data/shapenet_npz/shapenet_{train,val}.csv`
+- Fields: `vol_points/sdf`, `near_points/sdf`, `surface_points/normals`, `occ_grid_{64,128}`
 
 ## Key files
 | File | Role |
 |------|------|
-| `models/autoencoder.py` | `VecSetAutoEncoder`, `PointCloudDecoder` |
-| `models/utils.py` | Attention (SDPA), PointEmbed, FeedForward |
-| `models/bottleneck.py` | NormalizedBottleneck, KLBottleneck |
-| `engines/engine_ae.py` | Training loop, SDF+Chamfer losses, decoder_mode branching |
-| `utils/shapenet.py` | Dataset (returns surface+gt_pc for encoder/Chamfer GT) |
-| `utils/config.py` | OmegaConf loader → argparse.Namespace |
-| `configs/base.yaml` | All default hyperparameters |
-| `configs/chairs_*.yaml` | Per-ablation overrides |
-| `train.py` | Unified entry point |
+| `models/pointnet_ae.py` | PointNet encoder, DeepSDF/PC/Occ decoders |
+| `models/autoencoder.py` | VecSet transformer AE, cross-attn + patch PC decoders |
+| `engines/engine_ae.py` | Training loop: SDF, Chamfer, occ, consistency losses |
+| `utils/shapenet.py` | Dataset loader |
+| `utils/model_builder.py` | Model builder, checkpoint loader, encode/decode helpers |
+| `configs/base.yaml` | Default hyperparameters |
+| `utils/geometry.py` | Shared geometry: SDF grid, marching cubes, Chamfer distance |
+| `eval/evaluate_mesh.py` | SDF eval via marching cubes + Chamfer; PC eval direct |
+| `models/rectified_flow.py` | Rectified flow for latent generation |
+| `train_flow.py` / `sample_flow.py` / `cache_latents.py` | Flow pipeline |
 
 ## Training
 ```bash
-conda activate vecset && cd VecSetX/vecset
-
-# SDF only (baseline)
-python train.py configs/chairs_sdf.yaml
-
-# PC only
-python train.py configs/chairs_pc.yaml
-
-# Both (joint)
-python train.py configs/chairs_both.yaml
-
-# Override any config key inline
-python train.py configs/chairs_both.yaml lambda_pc=2.0 batch_size=16 epochs=100
+python train.py configs/<config>.yaml [key=value overrides]
+# e.g. python train.py configs/pointnet_both_surfel.yaml decoder.lambda_pc=2.0
 ```
+Configs: `pointnet_{sdf,pc,both_surfel,both_surfel_crosscons_ramp}.yaml`, `vecset_{both_xattn_pc,patch_{sdf,pc,both}}.yaml`
 
 ## Monitoring
 ```bash
 tensorboard --logdir output/ae/
 ```
-Logged scalars: `loss`, `lr`, `loss_vol`, `loss_near`, `loss_eikonal`,
-`loss_surface` (sdf/both modes), `loss_chamfer` (pc/both modes).
+Scalars: `loss`, `lr`, `loss_vol`, `loss_near`, `loss_eikonal`, `loss_surface`, `loss_chamfer`, `loss_occ`, `loss_consistency`.

@@ -5,9 +5,9 @@ then correlates with per-shape Chamfer distances to understand which geometric
 properties predict decoder difficulty and where joint training helps.
 
 Two phases:
-  python analyze_hardness.py features   # Compute geometric features → CSV
-  python analyze_hardness.py analyze    # Correlate with CD → figures + report
-  python analyze_hardness.py all        # Both
+  python analysis/analyze_hardness.py features   # Compute geometric features → CSV
+  python analysis/analyze_hardness.py analyze    # Correlate with CD → figures + report
+  python analysis/analyze_hardness.py all        # Both
 
 Geometric features computed:
   From surface points (NPZ):
@@ -28,18 +28,13 @@ Geometric features computed:
 
 import argparse
 import csv
-import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from tqdm import tqdm
 
-BASE_DIR = Path(__file__).parent / 'output' / 'ae'
-CD_CSV = BASE_DIR / 'per_shape_chamfer.csv'
-FEAT_CSV = BASE_DIR / 'shape_features.csv'
-ANALYSIS_DIR = BASE_DIR / 'analysis'
-SHAPENET_ROOT = Path('/mnt/LIVELAB_NAS/shashank/3d_joint_rep/data/ShapeNetCore/03001627')
+from analysis.model_registry import DEFAULT_BASE_DIR
 
 
 # ── Feature extraction ──────────────────────────────────────────────────────
@@ -125,10 +120,10 @@ def features_from_surface(surface_pts, surface_normals):
     return feats
 
 
-def features_from_mesh(model_id):
+def features_from_mesh(model_id, shapenet_root):
     """Compute features from original ShapeNet mesh."""
     feats = {}
-    mesh_path = SHAPENET_ROOT / model_id / 'models' / 'model_normalized.obj'
+    mesh_path = shapenet_root / model_id / 'models' / 'model_normalized.obj'
     if not mesh_path.exists():
         return feats
 
@@ -169,8 +164,10 @@ def features_from_mesh(model_id):
     return feats
 
 
-def run_features():
+def run_features(base_dir, shapenet_root):
     """Phase 1: Compute geometric features for all val shapes."""
+    CD_CSV = base_dir / 'per_shape_chamfer.csv'
+    FEAT_CSV = base_dir / 'shape_features.csv'
     # Get shape paths from per-shape CD CSV
     df = pd.read_csv(CD_CSV)
     shape_paths = sorted(df['shape_path'].unique())
@@ -198,7 +195,7 @@ def run_features():
 
         row = {'shape_path': npz_path, 'model_id': model_id}
         row.update(features_from_surface(pts, nrm))
-        row.update(features_from_mesh(model_id))
+        row.update(features_from_mesh(model_id, shapenet_root))
         all_rows.append(row)
 
     feat_df = pd.DataFrame(all_rows)
@@ -209,12 +206,16 @@ def run_features():
 
 # ── Analysis ────────────────────────────────────────────────────────────────
 
-def run_analyze():
+def run_analyze(base_dir):
     """Phase 2: Correlate geometric features with per-shape CD."""
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     from scipy import stats
+
+    CD_CSV = base_dir / 'per_shape_chamfer.csv'
+    FEAT_CSV = base_dir / 'shape_features.csv'
+    ANALYSIS_DIR = base_dir / 'analysis'
 
     ANALYSIS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -559,9 +560,16 @@ def run_analyze():
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('phase', choices=['features', 'analyze', 'all'])
+    parser.add_argument('--base_dir', type=Path, default=DEFAULT_BASE_DIR,
+                        help='Root dir containing model outputs (default: output/ae)')
+    parser.add_argument('--shapenet_root', type=Path, default=None,
+                        help='Path to ShapeNet category dir (e.g. .../ShapeNetCore/03001627). '
+                             'Required for features phase.')
     args = parser.parse_args()
 
     if args.phase in ('features', 'all'):
-        run_features()
+        if args.shapenet_root is None:
+            parser.error("--shapenet_root is required for the features phase")
+        run_features(base_dir=args.base_dir, shapenet_root=args.shapenet_root)
     if args.phase in ('analyze', 'all'):
-        run_analyze()
+        run_analyze(base_dir=args.base_dir)

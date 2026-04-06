@@ -44,6 +44,124 @@ class PointCloudDecoder(nn.Module):
         return pts.view(x.shape[0], self.num_points, 3)
 
 
+class PointCloudPatchDecoder(nn.Module):
+    """Capsule-style point cloud decoder for VecSet latents.
+
+    Each latent vector generates a local surface patch by folding a 2D grid
+    through a shared MLP. Self-attention among latents provides global
+    coordination, but point generation is per-vector (no cross-attention).
+
+    Based on 3D Point Capsule Networks (Zhao et al., CVPR 2019) / AtlasNet.
+
+    Args:
+        latent_dim: Dimension of each latent vector (D). Default: 512
+        num_latents: Number of latent vectors (N). Default: 256
+        points_per_patch: Points generated per latent (K). Default: 16
+        num_self_attn_layers: Self-attention layers before decoding. Default: 2
+        num_heads: Attention heads. Default: 8
+        mlp_hidden_dims: Hidden dims for the folding MLP. Default: [256, 256, 128]
+        output_activation: 'tanh' or 'none'. Default: 'tanh'
+        predict_centers: If True, predict a per-latent center offset. Default: False
+    """
+    def __init__(
+        self,
+        latent_dim: int = 512,
+        num_latents: int = 256,
+        points_per_patch: int = 16,
+        num_self_attn_layers: int = 2,
+        num_heads: int = 8,
+        mlp_hidden_dims: list = None,
+        output_activation: str = 'tanh',
+        predict_centers: bool = False,
+    ):
+        super().__init__()
+        if mlp_hidden_dims is None:
+            mlp_hidden_dims = [256, 256, 128]
+
+        self.num_latents = num_latents
+        self.points_per_patch = points_per_patch
+        self.predict_centers = predict_centers
+
+        # Fixed uniform 2D grid on [0, 1]^2
+        grid_size = int(math.ceil(math.sqrt(points_per_patch)))
+        ticks = torch.linspace(0.0, 1.0, grid_size)
+        gx, gy = torch.meshgrid(ticks, ticks, indexing='ij')
+        grid = torch.stack([gx.reshape(-1), gy.reshape(-1)], dim=-1)[:points_per_patch]  # (K, 2)
+        self.register_buffer('grid', grid)
+
+        # Self-attention layers (uses the same PreNorm+Attention style as the codebase)
+        dim_head = latent_dim // num_heads
+        self.self_attn_layers = nn.ModuleList()
+        for _ in range(num_self_attn_layers):
+            self.self_attn_layers.append(nn.ModuleList([
+                PreNorm(latent_dim, Attention(latent_dim, heads=num_heads, dim_head=dim_head)),
+                PreNorm(latent_dim, FeedForward(latent_dim)),
+            ]))
+
+        # Shared folding MLP: (D + 2) → hidden_dims → 3
+        layers = []
+        in_dim = latent_dim + 2
+        for h in mlp_hidden_dims:
+            layers.append(nn.Linear(in_dim, h))
+            layers.append(nn.ReLU(inplace=True))
+            in_dim = h
+        layers.append(nn.Linear(in_dim, 3))
+        if output_activation == 'tanh':
+            layers.append(nn.Tanh())
+        self.folding_mlp = nn.Sequential(*layers)
+
+        # Optional per-latent center prediction
+        if predict_centers:
+            self.center_head = nn.Sequential(
+                nn.LayerNorm(latent_dim),
+                nn.Linear(latent_dim, 3),
+                nn.Tanh(),
+            )
+
+    def forward(self, latent_set: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            latent_set: (B, N, D) tensor of latent vectors
+        Returns:
+            points: (B, N*K, 3) predicted point cloud
+        """
+        B, N, D = latent_set.shape
+
+        # Self-attention for global coordination
+        x = latent_set
+        for self_attn, ff in self.self_attn_layers:
+            x = self_attn(x) + x
+            x = ff(x) + x
+
+        K = self.points_per_patch
+
+        # Expand latents: (B, N, 1, D) → (B, N, K, D)
+        x_exp = x.unsqueeze(2).expand(B, N, K, D)
+        # Expand grid:    (K, 2) → (1, 1, K, 2) → (B, N, K, 2)
+        g_exp = self.grid.unsqueeze(0).unsqueeze(0).expand(B, N, K, 2)
+        # Concat → (B, N, K, D+2), flatten → (B*N*K, D+2)
+        inp = torch.cat([x_exp, g_exp], dim=-1).reshape(B * N * K, D + 2)
+
+        # Folding MLP → (B*N*K, 3) → (B, N*K, 3)
+        pts = self.folding_mlp(inp).reshape(B, N, K, 3)
+
+        if self.predict_centers:
+            centers = self.center_head(x)          # (B, N, 3)
+            pts = pts + centers.unsqueeze(2)       # broadcast add per-patch center
+
+        return pts.reshape(B, N * K, 3)
+
+    def get_patch_assignments(self) -> str:
+        """Utility: describes the point→patch mapping for visualization/debugging."""
+        K = self.points_per_patch
+        N = self.num_latents
+        return (
+            f"Total points: {N * K}, "
+            f"Patches: {N}, Points/patch: {K}. "
+            f"Point i belongs to patch i // {K}."
+        )
+
+
 class CrossAttentionPCDecoder(nn.Module):
     """Cross-attention point cloud decoder (3DShape2VecSet-style).
 
@@ -164,6 +282,16 @@ class VecSetAutoEncoder(nn.Module):
             self.pc_decoder = CrossAttentionPCDecoder(
                 dim=dim, num_points=num_pc_points,
                 num_layers=pc_decoder_layers, dim_head=dim_head,
+            )
+        elif pc_decoder_type == 'patch':
+            # N*K must equal num_pc_points; derive K from num_latents
+            points_per_patch = max(1, num_pc_points // num_latents)
+            self.pc_decoder = PointCloudPatchDecoder(
+                latent_dim=dim,
+                num_latents=num_latents,
+                points_per_patch=points_per_patch,
+                num_self_attn_layers=pc_decoder_layers,
+                num_heads=dim // dim_head,
             )
         else:
             self.pc_decoder = PointCloudDecoder(dim=dim, num_points=num_pc_points)
@@ -334,3 +462,111 @@ def learnable_vec512x16_dim512_depth8_nb_xattn_pc(pc_size=8192, num_pc_points=81
         pc_decoder_layers=pc_decoder_layers,
         use_checkpoint=use_checkpoint,
     )
+
+# ── Patch-based PC decoder variants ─────────────────────────────────────────
+
+# Small: matches learnable_vec512x16_dim512_depth8_nb_xattn_pc sizing
+def learnable_vec512x16_dim512_depth8_nb_patch_pc(pc_size=8192, num_pc_points=8192,
+                                                    pc_decoder_layers=2, use_checkpoint=False, **kwargs):
+    return create_autoencoder(
+        depth=8, dim=512, M=512,
+        N=pc_size, query_type='learnable',
+        bottleneck=NormalizedBottleneck,
+        bottleneck_args={'dim': 512, 'latent_dim': 16},
+        num_pc_points=num_pc_points,
+        pc_decoder_type='patch',
+        pc_decoder_layers=pc_decoder_layers,
+        use_checkpoint=use_checkpoint,
+    )
+
+# Small + FPS queries
+def point_vec512x16_dim512_depth8_nb_patch_pc(pc_size=8192, num_pc_points=8192,
+                                                pc_decoder_layers=2, use_checkpoint=False, **kwargs):
+    return create_autoencoder(
+        depth=8, dim=512, M=512,
+        N=pc_size, query_type='point',
+        bottleneck=NormalizedBottleneck,
+        bottleneck_args={'dim': 512, 'latent_dim': 16},
+        num_pc_points=num_pc_points,
+        pc_decoder_type='patch',
+        pc_decoder_layers=pc_decoder_layers,
+        use_checkpoint=use_checkpoint,
+    )
+
+# Full: matches learnable_vec1024x16_dim1024_depth24_nb_xattn_pc sizing
+def learnable_vec1024x16_dim1024_depth24_nb_patch_pc(pc_size=8192, num_pc_points=8192,
+                                                       pc_decoder_layers=2, use_checkpoint=False, **kwargs):
+    return create_autoencoder(
+        depth=24, dim=1024, M=1024,
+        N=pc_size, query_type='learnable',
+        bottleneck=NormalizedBottleneck,
+        bottleneck_args={'dim': 1024, 'latent_dim': 16},
+        num_pc_points=num_pc_points,
+        pc_decoder_type='patch',
+        pc_decoder_layers=pc_decoder_layers,
+        use_checkpoint=use_checkpoint,
+    )
+
+# Full + FPS queries
+def point_vec1024x16_dim1024_depth24_nb_patch_pc(pc_size=8192, num_pc_points=8192,
+                                                    pc_decoder_layers=2, use_checkpoint=False, **kwargs):
+    return create_autoencoder(
+        depth=24, dim=1024, M=1024,
+        N=pc_size, query_type='point',
+        bottleneck=NormalizedBottleneck,
+        bottleneck_args={'dim': 1024, 'latent_dim': 16},
+        num_pc_points=num_pc_points,
+        pc_decoder_type='patch',
+        pc_decoder_layers=pc_decoder_layers,
+        use_checkpoint=use_checkpoint,
+    )
+
+
+# ── Chamfer distance ────────────────────────────────────────────────────────
+
+def chamfer_distance(pred: torch.Tensor, gt: torch.Tensor) -> torch.Tensor:
+    """Bidirectional Chamfer Distance (L2).
+
+    Tries pytorch3d first; falls back to pure-PyTorch via torch.cdist.
+
+    Args:
+        pred: (B, M1, 3) predicted point cloud
+        gt:   (B, M2, 3) ground truth point cloud
+    Returns:
+        loss: scalar, mean over batch
+    """
+    try:
+        from pytorch3d.loss import chamfer_distance as _p3d_cd
+        loss, _ = _p3d_cd(pred, gt)
+        return loss
+    except ImportError:
+        pass
+    dist = torch.cdist(pred.float(), gt.float())  # (B, M1, M2)
+    return dist.min(dim=2)[0].mean() + dist.min(dim=1)[0].mean()
+
+
+# ── Standalone test ─────────────────────────────────────────────────────────
+
+if __name__ == '__main__':
+    print("Testing PointCloudPatchDecoder...")
+    B, N, D, K = 2, 256, 512, 16
+    decoder = PointCloudPatchDecoder(
+        latent_dim=D, num_latents=N, points_per_patch=K,
+        num_self_attn_layers=2, num_heads=8,
+        predict_centers=True,
+    )
+    n_params = sum(p.numel() for p in decoder.parameters())
+    print(f"  Parameters: {n_params / 1e6:.2f}M")
+    print(f"  {decoder.get_patch_assignments()}")
+
+    x = torch.randn(B, N, D)
+    out = decoder(x)
+    expected = (B, N * K, 3)
+    assert out.shape == expected, f"Shape mismatch: {out.shape} != {expected}"
+    print(f"  Output shape: {out.shape}  (expected {expected})  OK")
+
+    gt = torch.randn(B, N * K, 3)
+    loss = chamfer_distance(out, gt)
+    loss.backward()
+    print(f"  Chamfer loss: {loss.item():.4f}  backward OK")
+    print("All tests passed.")

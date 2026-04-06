@@ -4,7 +4,7 @@ Saves .ply (point clouds) and .obj (meshes) organized by category so you
 can open them in MeshLab, Blender, etc.
 
 Usage:
-    python export_shapes.py [--top_k 10] [--joint_model joint_crosscons_ramp]
+    python analysis/export_shapes.py [--top_k 10] [--joint_model joint_crosscons_ramp]
                             [--resolution 128]
 
 Output structure:
@@ -27,8 +27,6 @@ Output structure:
 """
 
 import argparse
-import csv
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -36,29 +34,15 @@ import pandas as pd
 import torch
 import trimesh
 
-sys.path.insert(0, str(Path(__file__).parent))
-from evaluate_mesh import query_sdf_grid, extract_mesh, sample_mesh_points, chamfer
+from utils.geometry import query_sdf_grid, extract_mesh, sample_mesh_points
 from utils.config import load_config
 from utils.model_builder import build_model, load_checkpoint, encode as model_encode
-
-BASE_DIR = Path(__file__).parent / 'output' / 'ae'
-CSV_PATH = BASE_DIR / 'per_shape_chamfer.csv'
-SHAPES_DIR = BASE_DIR / 'analysis' / 'shapes'
-
-MODELS = {
-    'pc_only':                   {'dir': 'pointnet_pc_1k',                          'sdf': False, 'pc': True},
-    'sdf_only':                  {'dir': 'pointnet_sdf_1k',                         'sdf': True,  'pc': False},
-    'joint_surfel':              {'dir': 'pointnet_both_surfel_1k',                 'sdf': True,  'pc': True},
-    'joint_crosscons_ramp':      {'dir': 'pointnet_both_surfel_crosscons_ramp',     'sdf': True,  'pc': True},
-    'joint_crosscons_unified':   {'dir': 'pointnet_both_surfel_crosscons_unified',  'sdf': True,  'pc': True},
-    'joint_voxel':               {'dir': 'pointnet_both_surfel_voxel',              'sdf': True,  'pc': True},
-    'joint_nosurfel':            {'dir': 'pointnet_both',                           'sdf': True,  'pc': True},
-}
+from analysis.model_registry import MODELS, DEFAULT_BASE_DIR
 
 
-def load_model_for_eval(model_name, device):
+def load_model_for_eval(model_name, device, base_dir):
     info = MODELS[model_name]
-    output_dir = BASE_DIR / info['dir']
+    output_dir = base_dir / info['dir']
     cfg = load_config(str(output_dir / 'config.yaml'))
     if cfg.model.arch == 'pointnet_deepsdf_256':
         from omegaconf import OmegaConf
@@ -83,7 +67,6 @@ def load_shape_data(npz_path, seed=42):
 
 
 def save_pointcloud(pts, path):
-    """Save point cloud as .ply."""
     cloud = trimesh.PointCloud(pts)
     cloud.export(str(path))
 
@@ -91,7 +74,6 @@ def save_pointcloud(pts, path):
 def export_reconstructions(model, cfg, enc_surface, enc_normals, device,
                            out_dir, prefix, do_sdf=True, do_pc=True,
                            resolution=128, n_points=8192):
-    """Run model and save reconstructed mesh/points."""
     surface_t = torch.from_numpy(enc_surface).unsqueeze(0).to(device)
     normals_t = torch.from_numpy(enc_normals).unsqueeze(0).to(device)
     use_normals = cfg.model.use_normals
@@ -115,8 +97,7 @@ def export_reconstructions(model, cfg, enc_surface, enc_normals, device,
 
 
 def process_category(category_name, shape_paths, single_name, joint_name,
-                     decoder_type, wide, device, resolution):
-    """Export shapes for one category."""
+                     decoder_type, wide, device, resolution, base_dir, shapes_dir):
     single_info = MODELS[single_name]
     joint_info = MODELS[joint_name]
 
@@ -124,14 +105,13 @@ def process_category(category_name, shape_paths, single_name, joint_name,
     joint_col = f'{joint_name}/{decoder_type}'
 
     print(f"\n  Loading {single_name}...")
-    single_model, single_cfg = load_model_for_eval(single_name, device)
+    single_model, single_cfg = load_model_for_eval(single_name, device, base_dir)
     print(f"  Loading {joint_name}...")
-    joint_model, joint_cfg = load_model_for_eval(joint_name, device)
+    joint_model, joint_cfg = load_model_for_eval(joint_name, device, base_dir)
 
-    cat_dir = SHAPES_DIR / category_name
+    cat_dir = shapes_dir / category_name
     cat_dir.mkdir(parents=True, exist_ok=True)
 
-    # Write category-level index
     index_lines = [f"Category: {category_name}", f"Single: {single_name}, Joint: {joint_name}",
                    f"Decoder: {decoder_type}", ""]
     index_lines.append(f"{'Shape ID':>40s} {'Single CD':>10s} {'Joint CD':>10s} {'Delta':>10s}")
@@ -164,7 +144,6 @@ def process_category(category_name, shape_paths, single_name, joint_name,
             resolution=resolution,
         )
 
-        # Info file
         info = (f"Shape: {shape_id}\nSource: {npz_path}\n"
                 f"{single_name} CD: {single_cd:.3f}\n"
                 f"{joint_name} CD: {joint_cd:.3f}\n"
@@ -172,7 +151,7 @@ def process_category(category_name, shape_paths, single_name, joint_name,
         (shape_dir / 'info.txt').write_text(info)
 
         index_lines.append(f"{shape_id:>40s} {single_cd:10.2f} {joint_cd:10.2f} {delta:+10.2f}")
-        print(f"    {shape_id}: {single_cd:.2f} → {joint_cd:.2f} (Δ={delta:+.2f})")
+        print(f"    {shape_id}: {single_cd:.2f} -> {joint_cd:.2f} (delta={delta:+.2f})")
 
     (cat_dir / 'index.txt').write_text('\n'.join(index_lines) + '\n')
 
@@ -182,10 +161,16 @@ def process_category(category_name, shape_paths, single_name, joint_name,
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument('--base_dir', type=Path, default=DEFAULT_BASE_DIR,
+                        help='Root dir containing model output folders (default: output/ae)')
     parser.add_argument('--top_k', type=int, default=10)
     parser.add_argument('--joint_model', default='joint_crosscons_ramp')
     parser.add_argument('--resolution', type=int, default=128)
     args = parser.parse_args()
+
+    BASE_DIR = args.base_dir
+    CSV_PATH = BASE_DIR / 'per_shape_chamfer.csv'
+    SHAPES_DIR = BASE_DIR / 'analysis' / 'shapes'
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
@@ -199,35 +184,29 @@ def main():
 
     categories = []
 
-    # ── SDF categories ────────────────────────────────────────────────────────
     sdf_single = 'sdf_only/sdf'
     sdf_joint = f'{jm}/sdf'
     if sdf_single in wide.columns and sdf_joint in wide.columns:
         sub = wide[[sdf_single, sdf_joint]].dropna()
         sub['delta'] = sub[sdf_single] - sub[sdf_joint]
 
-        # Rescued: SDF-only fails badly, joint succeeds
         rescued = sub[(sub[sdf_single] > 50) & (sub[sdf_joint] < 10)]
         rescued = rescued.sort_values(sdf_single, ascending=False).head(k)
         if len(rescued) > 0:
             categories.append(('sdf_rescued', list(rescued.index), 'sdf_only', jm, 'sdf'))
 
-        # Most improved (by absolute delta)
         top = sub.nlargest(k, 'delta')
         categories.append(('sdf_most_improved', list(top.index), 'sdf_only', jm, 'sdf'))
 
-        # Most degraded
         bot = sub.nsmallest(k, 'delta')
         bot = bot[bot['delta'] < 0]
         if len(bot) > 0:
             categories.append(('sdf_most_degraded', list(bot.index), 'sdf_only', jm, 'sdf'))
 
-        # Top 20% hardest for SDF-only
         thresh = sub[sdf_single].quantile(0.80)
         hard = sub[sub[sdf_single] > thresh].sort_values(sdf_single, ascending=False).head(k)
         categories.append(('sdf_hard', list(hard.index), 'sdf_only', jm, 'sdf'))
 
-    # ── PC categories ─────────────────────────────────────────────────────────
     pc_single = 'pc_only/pc'
     pc_joint = f'{jm}/pc'
     if pc_single in wide.columns and pc_joint in wide.columns:
@@ -246,7 +225,6 @@ def main():
         hard = sub[sub[pc_single] > thresh].sort_values(pc_single, ascending=False).head(k)
         categories.append(('pc_hard', list(hard.index), 'pc_only', jm, 'pc'))
 
-    # ── Export all categories ─────────────────────────────────────────────────
     print(f"Exporting {sum(len(c[1]) for c in categories)} shapes across "
           f"{len(categories)} categories to {SHAPES_DIR}/")
 
@@ -255,10 +233,9 @@ def main():
         print(f"Category: {cat_name} ({len(paths)} shapes)")
         print(f"{'='*60}")
         process_category(cat_name, paths, single, joint, dec_type, wide,
-                         device, args.resolution)
+                         device, args.resolution, BASE_DIR, SHAPES_DIR)
 
     print(f"\nDone. All shapes exported to {SHAPES_DIR}/")
-    print("Open .obj files in MeshLab/Blender, .ply files for point clouds.")
 
 
 if __name__ == '__main__':

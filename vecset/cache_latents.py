@@ -27,7 +27,7 @@ from utils.shapenet import ShapeNet
 from utils.model_builder import build_model, load_checkpoint, is_vecset, encode as model_encode
 
 
-def cache_split(model, dataset, batch_size, device, use_normals, vecset_mode):
+def cache_split(model, dataset, batch_size, device, use_normals):
     loader = torch.utils.data.DataLoader(
         dataset, batch_size=batch_size, shuffle=False,
         num_workers=4, pin_memory=True, drop_last=False,
@@ -44,9 +44,6 @@ def cache_split(model, dataset, batch_size, device, use_normals, vecset_mode):
             npz_paths = batch[7]                    # tuple of strings
 
             latent = model_encode(model, surface, surface_normals, use_normals)
-            if vecset_mode:
-                # Flatten [B, M, D] → [B, M*D]
-                latent = latent.reshape(latent.shape[0], -1)
             all_latents.append(latent.cpu())
             all_paths.extend(npz_paths)
 
@@ -73,9 +70,9 @@ def main():
     print(f"Loaded checkpoint from {args.checkpoint} ({'VecSet' if vecset_mode else 'PointNet'})")
 
     if vecset_mode:
-        # VecSet: batch_size=1 due to memory, latents will be flattened
+        # VecSet: batch_size=1 due to memory
         args.batch_size = 1
-        print(f"VecSet mode: batch_size=1, latents will be flattened to [B, M*D]")
+        print(f"VecSet mode: batch_size=1")
 
     # Build datasets (no SDF sampling needed, just surface for encoding)
     ds_kwargs = dict(
@@ -94,14 +91,14 @@ def main():
 
     # Cache train
     train_latents, train_paths = cache_split(
-        model, dataset_train, args.batch_size, device, use_normals, vecset_mode)
+        model, dataset_train, args.batch_size, device, use_normals)
     torch.save({'latents': train_latents, 'paths': train_paths},
                os.path.join(args.output_dir, 'train_latents.pt'))
     print(f"Train latents: {train_latents.shape} → {args.output_dir}/train_latents.pt")
 
     # Cache val
     val_latents, val_paths = cache_split(
-        model, dataset_val, args.batch_size, device, use_normals, vecset_mode)
+        model, dataset_val, args.batch_size, device, use_normals)
     torch.save({'latents': val_latents, 'paths': val_paths},
                os.path.join(args.output_dir, 'val_latents.pt'))
     print(f"Val latents: {val_latents.shape} → {args.output_dir}/val_latents.pt")

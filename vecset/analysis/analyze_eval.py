@@ -1,63 +1,50 @@
 """Per-shape Chamfer analysis + SDF field quality check.
 
-Loads crosscons_bidir model, evaluates first 50 val shapes,
-prints detailed statistics and identifies worst shapes.
+Evaluates a model on N val shapes, prints Chamfer statistics,
+identifies worst shapes, and probes SDF field quality.
+
+Usage:
+    python analysis/analyze_eval.py configs/pointnet_both_crosscons_bidir.yaml \
+        data.folder=/path/to/shapenet_npz \
+        resume=output/ae/pointnet_both_crosscons_bidir/checkpoint-499.pth \
+        [--n_shapes 50] [--resolution 128]
 """
 
-import sys
+import argparse
 from pathlib import Path
 
 import numpy as np
 import torch
 from tqdm import tqdm
 
-sys.path.insert(0, str(Path(__file__).parent))
-import models as model_registry
 from utils.config import load_config
 from utils.shapenet import ShapeNet
-
-# Re-use helpers from evaluate_mesh.py
-from evaluate_mesh import (
-    build_grid, query_sdf_grid, extract_mesh,
-    sample_mesh_points, chamfer,
-)
-
-# ── Config ────────────────────────────────────────────────────────────────────
-CONFIG_PATH = 'configs/pointnet_both_crosscons_bidir.yaml'
-OVERRIDES = [
-    'data.folder=/mnt/LIVELAB_NAS/shashank/3d_joint_rep/data/shapenet_npz',
-    'resume=output/ae/pointnet_both_crosscons_bidir/checkpoint-499.pth',
-]
-N_SHAPES = 50
-RESOLUTION = 128        # lower than default 256 for speed
-N_POINTS = 8192
-SDF_PROBE_SHAPES = 5    # number of shapes for SDF field quality check
+from utils.model_builder import build_model, load_checkpoint, encode as model_encode
+from utils.geometry import query_sdf_grid, extract_mesh, sample_mesh_points, chamfer_l2sq
 
 
 def main():
-    cfg = load_config(CONFIG_PATH, OVERRIDES)
+    parser = argparse.ArgumentParser(description='Per-shape Chamfer analysis + SDF field quality check.')
+    parser.add_argument('config', help='Config YAML path')
+    parser.add_argument('overrides', nargs='*', help='dot-notation overrides (e.g. data.folder=/path resume=/ckpt)')
+    parser.add_argument('--n_shapes', type=int, default=50)
+    parser.add_argument('--resolution', type=int, default=128)
+    parser.add_argument('--n_points', type=int, default=8192)
+    parser.add_argument('--sdf_probe_shapes', type=int, default=5)
+    args = parser.parse_args()
+
+    N_SHAPES = args.n_shapes
+    RESOLUTION = args.resolution
+    N_POINTS = args.n_points
+    SDF_PROBE_SHAPES = args.sdf_probe_shapes
+
+    cfg = load_config(args.config, args.overrides)
     device = torch.device(cfg.device)
 
     # ── Model ─────────────────────────────────────────────────────────────────
-    model = model_registry.__dict__[cfg.model.arch](
-        pc_size=cfg.model.point_cloud_size,
-        num_pc_points=cfg.decoder.num_pc_points,
-        use_checkpoint=cfg.model.use_checkpoint,
-        use_normals=cfg.model.use_normals,
-        latent_dim=cfg.model.latent_dim,
-        enc_dims=list(cfg.model.enc_dims),
-        enc_fc_dim=cfg.model.enc_fc_dim,
-        sdf_hidden_dim=cfg.model.sdf_hidden_dim,
-        n_sdf_layers=cfg.model.n_sdf_layers,
-        sdf_dropout=cfg.model.sdf_dropout,
-        sdf_skip_layer=cfg.model.sdf_skip_layer,
-        pc_hidden_dim=cfg.model.pc_hidden_dim,
-    ).to(device)
+    model = build_model(cfg, device)
     model.eval()
-
-    ckpt = torch.load(cfg.resume, map_location='cpu', weights_only=False)
-    state = ckpt.get('model', ckpt)
-    model.load_state_dict(state, strict=True)
+    load_checkpoint(model, cfg.resume)
     print(f"Loaded checkpoint: {cfg.resume}")
 
     # ── Dataset ───────────────────────────────────────────────────────────────
@@ -87,33 +74,27 @@ def main():
         if i >= N_SHAPES:
             break
 
-        # batch: (points, sdf, surface, gt_pc, surface_normals, gt_normals, label, path)
-        surface = batch[2].to(device)            # [1, pc_size, 3]
-        gt_pc   = batch[3].numpy()[0]            # [n_points, 3]
-        surface_normals = batch[4].to(device)    # [1, pc_size, 3]
-        shape_path = batch[7][0]                 # string
+        surface = batch[2].to(device)
+        gt_pc   = batch[3].numpy()[0]
+        surface_normals = batch[4].to(device)
+        shape_path = batch[7][0]
 
         with torch.no_grad():
-            surface_enc = (torch.cat([surface, surface_normals], dim=-1)
-                           if use_normals else surface)
-            latent = model.encoder(surface_enc)  # [1, latent_dim]
+            latent = model_encode(model, surface, surface_normals, use_normals)
 
         # -- SDF grid --
-        sdf_vol = query_sdf_grid(model, latent[0], RESOLUTION, device)
+        sdf_vol = query_sdf_grid(model, latent, RESOLUTION, device)
 
         # SDF field quality probe (for first few shapes)
         sdf_stats = None
         if i < SDF_PROBE_SHAPES:
             sdf_min = float(sdf_vol.min())
             sdf_max = float(sdf_vol.max())
-            total_voxels = sdf_vol.size
-            # Sign changes: count voxels where at least one neighbor has opposite sign
             sign = np.sign(sdf_vol)
             sign_change_x = np.abs(np.diff(sign, axis=0)) > 0
             sign_change_y = np.abs(np.diff(sign, axis=1)) > 0
             sign_change_z = np.abs(np.diff(sign, axis=2)) > 0
             n_sign_change = int(sign_change_x.sum() + sign_change_y.sum() + sign_change_z.sum())
-            # Total possible neighbor pairs
             total_pairs = (sign_change_x.size + sign_change_y.size + sign_change_z.size)
             frac_sign_change = n_sign_change / total_pairs
             sdf_stats = {
@@ -132,7 +113,7 @@ def main():
             continue
 
         pred_pts = sample_mesh_points(mesh, N_POINTS)
-        cd = chamfer(pred_pts, gt_pc)
+        cd = chamfer_l2sq(pred_pts, gt_pc)
         per_shape.append((cd, shape_path, sdf_stats))
 
     # ── Statistics ────────────────────────────────────────────────────────────

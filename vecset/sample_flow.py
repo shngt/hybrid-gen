@@ -16,30 +16,12 @@ import os
 
 import numpy as np
 import torch
-import mcubes
 from omegaconf import OmegaConf
 
 from models.rectified_flow import RectifiedFlow
 from utils.config import load_config
-import models as model_registry
-
-
-def create_grid(resolution=128, bound=1.0):
-    """Create a uniform 3D grid for marching cubes."""
-    coords = torch.linspace(-bound, bound, resolution)
-    xx, yy, zz = torch.meshgrid(coords, coords, coords, indexing='ij')
-    grid = torch.stack([xx, yy, zz], dim=-1).reshape(-1, 3)
-    return grid, resolution
-
-
-def extract_mesh(sdf_values, resolution, bound=1.0, level=0.0):
-    """Run marching cubes on an SDF grid."""
-    sdf_grid = sdf_values.reshape(resolution, resolution, resolution).cpu().numpy()
-    # mcubes expects inside < 0, so negate if needed (our SDF: inside < 0)
-    vertices, triangles = mcubes.marching_cubes(-sdf_grid, level)
-    # Rescale vertices from [0, resolution] to [-bound, bound]
-    vertices = vertices / resolution * (2 * bound) - bound
-    return vertices, triangles
+from utils.model_builder import build_model, load_checkpoint, decode_pc
+from utils.geometry import query_sdf_grid, extract_mesh
 
 
 def main():
@@ -86,35 +68,9 @@ def main():
 
     # ── Load autoencoder ─────────────────────────────────────────────────────
     ae_cfg = load_config(args.ae_config)
-    ae_model = model_registry.__dict__[ae_cfg.model.arch](
-        pc_size=ae_cfg.model.point_cloud_size,
-        num_pc_points=ae_cfg.decoder.num_pc_points,
-        use_checkpoint=False,
-        use_normals=ae_cfg.model.use_normals,
-        latent_dim=ae_cfg.model.latent_dim,
-        enc_dims=list(ae_cfg.model.enc_dims),
-        enc_fc_dim=ae_cfg.model.enc_fc_dim,
-        sdf_hidden_dim=ae_cfg.model.sdf_hidden_dim,
-        n_sdf_layers=ae_cfg.model.n_sdf_layers,
-        sdf_dropout=ae_cfg.model.sdf_dropout,
-        sdf_skip_layer=ae_cfg.model.sdf_skip_layer,
-        pc_hidden_dim=ae_cfg.model.pc_hidden_dim,
-    )
-    ae_ckpt = torch.load(args.ae_ckpt, map_location='cpu', weights_only=False)
-    state = ae_ckpt['model']
-    if 'encoder.conv1.weight' in state:
-        remap = {}
-        for k, v in state.items():
-            nk = k
-            for i, old_i in enumerate(['1', '2', '3']):
-                nk = nk.replace(f'encoder.conv{old_i}.', f'encoder.convs.{i}.')
-                nk = nk.replace(f'encoder.bn{old_i}.', f'encoder.bns.{i}.')
-            nk = nk.replace('encoder.bn4.', 'encoder.bn_fc.')
-            remap[nk] = v
-        state = remap
-    ae_model.load_state_dict(state)
-    ae_model.to(device)
+    ae_model = build_model(ae_cfg, device)
     ae_model.eval()
+    load_checkpoint(ae_model, args.ae_ckpt)
     print(f"Loaded autoencoder from {args.ae_ckpt}")
 
     # ── Sample latents from flow ─────────────────────────────────────────────
@@ -140,35 +96,31 @@ def main():
     os.makedirs(os.path.join(args.output_dir, 'meshes'), exist_ok=True)
     os.makedirs(os.path.join(args.output_dir, 'pointclouds'), exist_ok=True)
 
-    grid, res = create_grid(args.resolution)
-    grid = grid.to(device)
-
     with torch.no_grad():
         for i in range(args.n_samples):
             torch.cuda.empty_cache()
             latent = latents[i:i+1]  # [1, D]
 
-            # SDF mesh via marching cubes (chunked to avoid OOM)
-            chunk_size = 64**3  # ~260k points per chunk
-            sdf_chunks = []
-            for ci in range(0, grid.shape[0], chunk_size):
-                chunk = grid[ci:ci+chunk_size].unsqueeze(0)
-                sdf_chunks.append(ae_model.sdf_decoder(latent, chunk).cpu())
-            sdf_vals = torch.cat(sdf_chunks, dim=1)
-            verts, faces = extract_mesh(sdf_vals[0], res)
+            # SDF mesh via marching cubes
+            sdf_vol = query_sdf_grid(ae_model, latent, args.resolution, device)
+            mesh = extract_mesh(sdf_vol, args.resolution)
 
-            obj_path = os.path.join(args.output_dir, 'meshes', f'sample_{i:04d}.obj')
-            mcubes.export_obj(verts, faces, obj_path)
+            n_verts = 0
+            if mesh is not None and len(mesh.faces) > 0:
+                obj_path = os.path.join(args.output_dir, 'meshes', f'sample_{i:04d}.obj')
+                mesh.export(obj_path)
+                n_verts = len(mesh.vertices)
 
             # Point cloud from PC decoder (if available)
             has_pc = hasattr(ae_model, 'pc_decoder') and ae_model.pc_decoder is not None
+            pc_xyz = None
             if has_pc:
-                pc_pred = ae_model.pc_decoder(latent)  # [1, N, 3 or 6]
+                pc_pred = decode_pc(ae_model, latent)  # [1, N, 3+]
                 pc_xyz = pc_pred[0, :, :3].cpu().numpy()
                 np.save(os.path.join(args.output_dir, 'pointclouds', f'sample_{i:04d}.npy'), pc_xyz)
 
-            print(f"  [{i+1}/{args.n_samples}] mesh: {verts.shape[0]} verts"
-                  + (f", pc: {pc_xyz.shape[0]} pts" if has_pc else ""))
+            print(f"  [{i+1}/{args.n_samples}] mesh: {n_verts} verts"
+                  + (f", pc: {pc_xyz.shape[0]} pts" if pc_xyz is not None else ""))
 
     print(f"Done! Outputs in {args.output_dir}/")
 

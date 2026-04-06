@@ -1,4 +1,4 @@
-# VecSetX — Porting Guide (2026-04-03)
+# VecSetX — Porting Guide (2026-04-03, updated 2026-04-03)
 
 This document captures the full project state so work can continue on a new machine.
 
@@ -6,7 +6,7 @@ This document captures the full project state so work can continue on a new mach
 
 ```bash
 conda activate vecset   # Python 3.11, PyTorch 2.6+cu124
-cd VecSetX/vecset       # All commands assume this working directory
+cd vecset               # All commands assume this working directory
 ```
 
 Dependencies: `torch`, `torchvision`, `numpy`, `trimesh`, `scikit-image`, `omegaconf`, `tensorboard`, `tqdm`
@@ -20,41 +20,11 @@ Dependencies: `torch`, `torchvision`, `numpy`, `trimesh`, `scikit-image`, `omega
 - **CSVs**: `../data/shapenet_npz/shapenet_train.csv`, `shapenet_val.csv`
 - **Important**: Update `data.folder` in configs or pass as override to match the new machine's path
 
-## 3. Git State — Uncommitted Changes
+## 3. Git State
 
-The repo has significant uncommitted work. **All code changes are in the working tree, not committed.** Key modified files:
+All code is committed as of `ecb37e2`. No uncommitted changes.
 
-| File | What changed |
-|------|-------------|
-| `engines/engine_ae.py` | Added `decoder_mode='occ'` support, occupancy loss (BCEWithLogitsLoss), cross-decoder consistency with ramp schedule |
-| `models/pointnet_ae.py` | Added `OccupancyDecoder3D` (3D transposed conv), integrated into PointNet AE |
-| `evaluate_mesh.py` | **Critical bug fix**: removed double-batching of latent (old code did `latent.unsqueeze(0)` on already-batched `[1,D]`). Now uses `model_builder.py` helpers. Added legacy arch name remapping. |
-| `utils/model_builder.py` | New file: unified model builder, checkpoint loader with `voxel_decoder→occ_decoder` key remapping, `strict=False` loading, architecture-agnostic encode/decode helpers |
-| `utils/shapenet.py` | Added retry wrapper (3 attempts with 0.5s sleep) around NPZ loading to handle transient NAS I/O errors |
-| `train.py` | Added occ grid support (passes `occ_resolution` to dataset) |
-| `configs/base.yaml` | Added occ-related defaults (`voxel_resolution`, `voxel_base_channels`, `lambda_occ`) |
-| `models/rectified_flow.py` | Minor updates for flow training |
-| `train_flow.py`, `sample_flow.py`, `cache_latents.py` | Flow model training/sampling updates |
-
-### Untracked new files (important ones):
-
-| File | Purpose |
-|------|---------|
-| `configs/pointnet_occ_surfel.yaml` | Occ-only decoder, base_ch=64, surfel input |
-| `configs/pointnet_sdf_occ_surfel.yaml` | SDF + occ decoders, base_ch=64 |
-| `configs/pointnet_pc_occ_surfel.yaml` | PC + occ decoders, base_ch=64 |
-| `configs/pointnet_sdf_pc_occ_surfel.yaml` | All three decoders (SDF+PC+occ) |
-| `configs/pointnet_sdf_pc_occ_surfel_crosscons.yaml` | All three + cross-consistency ramp |
-| `configs/pointnet_both_surfel_crosscons_ramp.yaml` | SDF+PC surfel with consistency ramp (best model so far) |
-| `configs/pointnet_both_surfel_crosscons_unified.yaml` | SDF+PC surfel with consistency from epoch 0 |
-| `configs/pointnet_both_surfel_voxel.yaml` | SDF+PC surfel + old voxel decoder (base_ch=256, overfitted) |
-| `utils/model_builder.py` | Unified model builder (described above) |
-| `analyze_per_shape.py` | Per-shape Chamfer analysis, outputs CSV |
-| `analyze_hardness.py` | Geometric feature extraction + correlation analysis |
-| `precompute_occ_grids.py` | Script that generated occ_grid_64 and occ_grid_128 in NPZ files |
-| `eval_consistency.py` | Cross-decoder consistency evaluation |
-| `eval_cross_consistency.py` | Cross-model consistency evaluation |
-| `reeval_all.sh` / `reeval_remaining.sh` | Batch re-evaluation scripts |
+**Note**: `utils/shapenet.py` was accidentally excluded by the `.gitignore` pattern `shapenet*` (line 4), which was intended for data directories but also matched the Python file. Fix the gitignore and commit `utils/shapenet.py` before training.
 
 ## 4. Completed Trainings (all converged)
 
@@ -99,11 +69,11 @@ SDF evaluation via marching cubes at 128³, Chamfer L2² × 10³:
 
 ## 6. In-Progress Trainings
 
-### vecset_both_xattn_pc_noaug — RUNNING (epoch 12 of 500)
+### vecset_both_xattn_pc_noaug — NEEDS RESUME
 - VecSet architecture (50.7M params) retrained without augmentation
 - Previous VecSet run (with augment=true) had terrible SDF eval (mean CD=55); hypothesis is augmentation hurts VecSet
-- Val chamfer improving well: 0.60 → 0.15 by epoch 11
-- **Command to resume if killed**: `python train.py configs/vecset_both_xattn_pc.yaml output_dir=output/ae/vecset_both_xattn_pc_noaug log_dir=output/ae/vecset_both_xattn_pc_noaug data.folder=<DATA_PATH> resume=output/ae/vecset_both_xattn_pc_noaug/checkpoint-10.pth`
+- Was at epoch 12 on previous machine; needs resuming
+- **Command to resume**: `python train.py configs/vecset_both_xattn_pc.yaml output_dir=output/ae/vecset_both_xattn_pc_noaug log_dir=output/ae/vecset_both_xattn_pc_noaug data.folder=<DATA_PATH> resume=output/ae/vecset_both_xattn_pc_noaug/checkpoint-10.pth`
 
 ### pointnet_occ_surfel — NOT STARTED (needs GPU)
 - Occ-only decoder with base_ch=64 (~1.3M occ decoder params, 17M total)

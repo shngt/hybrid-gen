@@ -13,7 +13,7 @@ Pipeline:
   5. Derive COV, MMD, 1-NNA
 
 Usage:
-    python eval_generation.py \
+    python eval/eval_generation.py \
         --flow_ckpt output/flow/pointnet_sdf_ep499/checkpoint-999.pth \
         --ae_config configs/pointnet_sdf.yaml \
         --ae_ckpt output/ae/pointnet_sdf/checkpoint-499.pth \
@@ -23,86 +23,20 @@ Usage:
 import argparse
 import json
 import os
-import sys
+from pathlib import Path
 
 import numpy as np
 import torch
 import trimesh
-from skimage.measure import marching_cubes
 from tqdm import tqdm
 from omegaconf import OmegaConf
 
 from models.rectified_flow import RectifiedFlow
 from utils.config import load_config
 from utils.shapenet import ShapeNet
+from utils.model_builder import build_model, load_checkpoint, decode_sdf
+from utils.geometry import build_grid, extract_mesh, sample_mesh_points, pairwise_chamfer
 import models as model_registry
-
-
-# ── Helpers ──────────────────────────────────────────────────────────────────
-
-def build_grid(resolution, device):
-    lin = torch.linspace(-1.0, 1.0, resolution, device=device)
-    grid = torch.stack(torch.meshgrid(lin, lin, lin, indexing='ij'), dim=-1)
-    return grid.reshape(-1, 3)
-
-
-def query_sdf_chunked(sdf_decoder, latent, grid, chunk_size=64**3):
-    """Query SDF decoder in chunks to avoid OOM."""
-    sdf_chunks = []
-    for i in range(0, grid.shape[0], chunk_size):
-        chunk = grid[i:i+chunk_size].unsqueeze(0)
-        sdf_chunks.append(sdf_decoder(latent, chunk).cpu())
-    return torch.cat(sdf_chunks, dim=1)
-
-
-def extract_mesh(sdf_vol, resolution):
-    """Marching cubes on SDF volume, rescale to [-1, 1]."""
-    if sdf_vol.min() >= 0 or sdf_vol.max() <= 0:
-        return None
-    verts, faces, _, _ = marching_cubes(sdf_vol, level=0.0)
-    verts = verts / (resolution - 1) * 2.0 - 1.0
-    return trimesh.Trimesh(vertices=verts, faces=faces, process=False)
-
-
-def remap_old_keys(state):
-    """Remap old encoder key names (conv1→convs.0 etc.)."""
-    if 'encoder.conv1.weight' not in state:
-        return state
-    remap = {}
-    for k, v in state.items():
-        nk = k
-        for i, old_i in enumerate(['1', '2', '3']):
-            nk = nk.replace(f'encoder.conv{old_i}.', f'encoder.convs.{i}.')
-            nk = nk.replace(f'encoder.bn{old_i}.', f'encoder.bns.{i}.')
-        nk = nk.replace('encoder.bn4.', 'encoder.bn_fc.')
-        remap[nk] = v
-    return remap
-
-
-def pairwise_chamfer(A, B, batch_size=32, device='cuda'):
-    """Compute pairwise CD matrix between two point cloud sets.
-
-    Args:
-        A: [Na, P, 3] numpy array
-        B: [Nb, P, 3] numpy array
-    Returns:
-        cd_matrix: [Na, Nb] numpy array (L2² × 10³)
-    """
-    Na, Nb = len(A), len(B)
-    cd_matrix = np.zeros((Na, Nb), dtype=np.float32)
-    B_tensor = torch.from_numpy(B).float().to(device)
-
-    for i in tqdm(range(Na), desc='Pairwise CD', leave=False):
-        a = torch.from_numpy(A[i:i+1]).float().to(device)  # [1, P, 3]
-        for j in range(0, Nb, batch_size):
-            b_batch = B_tensor[j:j+batch_size]  # [B', P, 3]
-            B_ = b_batch.shape[0]
-            a_exp = a.expand(B_, -1, -1)  # [B', P, 3]
-            dist = torch.cdist(a_exp, b_batch)  # [B', P, P]
-            cd = dist.min(2)[0].pow(2).mean(1) + dist.min(1)[0].pow(2).mean(1)
-            cd_matrix[i, j:j+B_] = (cd * 1e3).cpu().numpy()
-
-    return cd_matrix
 
 
 def compute_metrics(cd_gen_ref, cd_gen_gen, cd_ref_ref):
@@ -182,24 +116,8 @@ def main():
 
     # ── Load autoencoder ─────────────────────────────────────────────────
     ae_cfg = load_config(args.ae_config)
-    ae_model = model_registry.__dict__[ae_cfg.model.arch](
-        pc_size=ae_cfg.model.point_cloud_size,
-        num_pc_points=ae_cfg.decoder.num_pc_points,
-        use_checkpoint=False,
-        use_normals=ae_cfg.model.use_normals,
-        latent_dim=ae_cfg.model.latent_dim,
-        enc_dims=list(ae_cfg.model.enc_dims),
-        enc_fc_dim=ae_cfg.model.enc_fc_dim,
-        sdf_hidden_dim=ae_cfg.model.sdf_hidden_dim,
-        n_sdf_layers=ae_cfg.model.n_sdf_layers,
-        sdf_dropout=ae_cfg.model.sdf_dropout,
-        sdf_skip_layer=ae_cfg.model.sdf_skip_layer,
-        pc_hidden_dim=ae_cfg.model.pc_hidden_dim,
-    )
-    ae_ckpt = torch.load(args.ae_ckpt, map_location='cpu', weights_only=False)
-    state = remap_old_keys(ae_ckpt['model'])
-    ae_model.load_state_dict(state)
-    ae_model.to(device)
+    ae_model = build_model(ae_cfg, device)
+    load_checkpoint(ae_model, args.ae_ckpt)
     ae_model.eval()
     print(f"AE model: {args.ae_ckpt}")
 
@@ -232,8 +150,12 @@ def main():
             torch.cuda.empty_cache()
             latent = latents[i:i+1]
 
-            sdf_vals = query_sdf_chunked(ae_model.sdf_decoder, latent, grid)
-            sdf_vol = sdf_vals[0].reshape(
+            sdf_vals = []
+            for ci in range(0, grid.shape[0], 64**3):
+                chunk = grid[ci:ci+64**3].unsqueeze(0)
+                sdf_vals.append(decode_sdf(ae_model, latent, chunk).cpu())
+            sdf_all = torch.cat(sdf_vals, dim=1)
+            sdf_vol = sdf_all[0].reshape(
                 args.resolution, args.resolution, args.resolution).numpy()
 
             mesh = extract_mesh(sdf_vol, args.resolution)
@@ -241,8 +163,8 @@ def main():
                 n_skipped += 1
                 continue
 
-            pts, _ = trimesh.sample.sample_surface(mesh, args.n_points)
-            gen_points.append(pts.astype(np.float32))
+            pts = sample_mesh_points(mesh, args.n_points)
+            gen_points.append(pts)
 
     gen_points = np.stack(gen_points)  # [N_valid, n_points, 3]
     print(f"Generated {len(gen_points)} valid meshes ({n_skipped} skipped)")

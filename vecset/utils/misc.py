@@ -217,8 +217,22 @@ def init_distributed_mode(args):
         args.world_size = int(os.environ['WORLD_SIZE'])
         args.gpu = int(os.environ['LOCAL_RANK'])
     elif 'SLURM_PROCID' in os.environ:
+        ntasks = int(os.environ.get('SLURM_NTASKS', 1))
+        if ntasks == 1:
+            # Single-task slurm job — no distributed training
+            print('Not using distributed mode (single SLURM task)')
+            setup_for_distributed(is_master=True)
+            args.distributed = False
+            return
         args.rank = int(os.environ['SLURM_PROCID'])
         args.gpu = args.rank % torch.cuda.device_count()
+        args.world_size = ntasks
+        node_list = os.environ.get('SLURM_NODELIST', 'localhost')
+        import subprocess
+        addr = subprocess.getoutput(f'scontrol show hostname {node_list} | head -n1')
+        os.environ['MASTER_ADDR'] = addr
+        os.environ.setdefault('MASTER_PORT', '29500')
+        args.dist_url = f"tcp://{addr}:{os.environ['MASTER_PORT']}"
     else:
         print('Not using distributed mode')
         setup_for_distributed(is_master=True)  # hack

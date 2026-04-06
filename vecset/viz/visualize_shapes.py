@@ -4,12 +4,11 @@ Loads per-shape CSV, finds interesting cases, renders GT + single + joint
 reconstructions as side-by-side 3D point cloud images.
 
 Usage:
-    python visualize_shapes.py [--top_k 8] [--model joint_crosscons_ramp] [--resolution 128]
+    python viz/visualize_shapes.py [--top_k 8] [--model joint_crosscons_ramp] [--resolution 128]
 """
 
 import argparse
 import csv
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -20,24 +19,14 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from mpl_toolkits.mplot3d import Axes3D
 
-sys.path.insert(0, str(Path(__file__).parent))
-from evaluate_mesh import query_sdf_grid, extract_mesh, sample_mesh_points, chamfer
+from utils.geometry import query_sdf_grid, extract_mesh, sample_mesh_points, chamfer_l2sq
 from utils.config import load_config
 from utils.model_builder import build_model, load_checkpoint, encode as model_encode
+from analysis.model_registry import MODELS, DEFAULT_BASE_DIR
 
-BASE_DIR = Path(__file__).parent / 'output' / 'ae'
+BASE_DIR = DEFAULT_BASE_DIR
 CSV_PATH = BASE_DIR / 'per_shape_chamfer.csv'
 VIS_DIR = BASE_DIR / 'analysis' / 'shape_vis'
-
-MODELS = {
-    'pc_only':                   {'dir': 'pointnet_pc_1k',                          'sdf': False, 'pc': True},
-    'sdf_only':                  {'dir': 'pointnet_sdf_1k',                         'sdf': True,  'pc': False},
-    'joint_surfel':              {'dir': 'pointnet_both_surfel_1k',                 'sdf': True,  'pc': True},
-    'joint_crosscons_ramp':      {'dir': 'pointnet_both_surfel_crosscons_ramp',     'sdf': True,  'pc': True},
-    'joint_crosscons_unified':   {'dir': 'pointnet_both_surfel_crosscons_unified',  'sdf': True,  'pc': True},
-    'joint_voxel':               {'dir': 'pointnet_both_surfel_voxel',              'sdf': True,  'pc': True},
-    'joint_nosurfel':            {'dir': 'pointnet_both',                           'sdf': True,  'pc': True},
-}
 
 
 def load_model_for_eval(model_name, device):
@@ -110,16 +99,11 @@ VIEW_LABELS = ['3/4 front', '3/4 back', 'front']
 
 
 def _project_2d(pts, elev_deg, azim_deg):
-    """Project 3D points to 2D using the same rotation as matplotlib's view_init.
-
-    Returns (N, 2) array in a right-handed screen frame.
-    """
+    """Project 3D points to 2D using the same rotation as matplotlib's view_init."""
     elev = np.radians(elev_deg)
     azim = np.radians(azim_deg)
-    # Rotation: azimuth around Z, then elevation tilt
     ce, se = np.cos(elev), np.sin(elev)
     ca, sa = np.cos(azim), np.sin(azim)
-    # Camera axes (right, up) in world coords
     right = np.array([-sa, ca, 0.0])
     up = np.array([-se * ca, -se * sa, ce])
     x = pts @ right
@@ -143,20 +127,17 @@ def render_pointcloud_2d(ax, pts, color='steelblue', elev=20, azim=135,
 
     proj = _project_2d(pts, elev, azim)
 
-    # Depth for shading (along the "into screen" axis)
     azim_r, elev_r = np.radians(azim), np.radians(elev)
     forward = np.array([np.cos(elev_r) * np.cos(azim_r),
                         np.cos(elev_r) * np.sin(azim_r),
                         np.sin(elev_r)])
     depth = pts @ forward
-    # Normalize depth to [0.3, 1.0] for alpha modulation
     d_min, d_max = depth.min(), depth.max()
     if d_max - d_min > 1e-8:
         depth_norm = 0.3 + 0.7 * (depth - d_min) / (d_max - d_min)
     else:
         depth_norm = np.full_like(depth, 0.65)
 
-    # Sort back-to-front so near points draw on top
     order = np.argsort(-depth)
     proj = proj[order]
     depth_norm = depth_norm[order]
@@ -175,16 +156,10 @@ def render_pointcloud_2d(ax, pts, color='steelblue', elev=20, azim=135,
 
 def make_comparison_grid(shapes_info, single_model_name, joint_model_name,
                          decoder_type, device, resolution=128, tag=''):
-    """Render a grid with multi-view 2D projections.
-
-    Layout: rows = shapes, column groups = [GT, single, joint],
-            each group has len(VIEWS) sub-columns for different viewpoints.
-
-    shapes_info: list of (npz_path, single_cd, joint_cd, delta)
-    """
+    """Render a grid with multi-view 2D projections."""
     n_shapes = len(shapes_info)
     n_views = len(VIEWS)
-    n_cols = 3 * n_views  # GT views + single views + joint views
+    n_cols = 3 * n_views
 
     single_model, single_cfg = load_model_for_eval(single_model_name, device)
     joint_model, joint_cfg = load_model_for_eval(joint_model_name, device)
@@ -193,7 +168,6 @@ def make_comparison_grid(shapes_info, single_model_name, joint_model_name,
                              figsize=(2.2 * n_cols, 2.5 * n_shapes),
                              squeeze=False)
 
-    # Column group headers
     group_labels = ['Ground Truth', single_model_name, joint_model_name]
     group_colors = ['forestgreen', 'steelblue', 'coral']
 
@@ -228,7 +202,6 @@ def make_comparison_grid(shapes_info, single_model_name, joint_model_name,
                 ax = axes[row, col]
                 render_pointcloud_2d(ax, pts, color=color, elev=elev, azim=azim)
 
-                # Column headers on first row
                 if row == 0:
                     if v == n_views // 2:
                         header = group_labels[group_idx]
@@ -243,25 +216,21 @@ def make_comparison_grid(shapes_info, single_model_name, joint_model_name,
                         elif group_idx == 2 and v == 0:
                             ax.set_title(f'CD={joint_cd:.2f}', fontsize=7, color='gray')
                 else:
-                    # Show CD on leftmost view of each model group
                     if v == 0 and group_idx == 1:
                         ax.set_title(f'CD={single_cd:.2f}', fontsize=7, color='gray')
                     elif v == 0 and group_idx == 2:
                         ax.set_title(f'CD={joint_cd:.2f}', fontsize=7, color='gray')
 
-        # Row label on the left
         improve_pct = delta / single_cd * 100 if single_cd > 0 else 0
         delta_color = 'green' if delta > 0 else 'red'
         axes[row, 0].set_ylabel(f'{shape_id}\nΔ={delta:+.1f} ({improve_pct:+.0f}%)',
                                 fontsize=7, color=delta_color, rotation=0,
                                 labelpad=60, va='center')
 
-    # Visual separators between groups (add vertical lines)
     for group_idx in range(1, 3):
         col = group_idx * n_views
         for row in range(n_shapes):
             ax = axes[row, col]
-            # Draw a line on the left edge
             ax.axvline(x=-1.15, color='lightgray', linewidth=2,
                        clip_on=False, zorder=-1)
 
@@ -305,8 +274,7 @@ def main():
         sub['delta'] = sub[single_col] - sub[joint_col]
         sub['pct'] = sub['delta'] / sub[single_col] * 100
 
-        # Sort by improvement
-        top_improved = sub.nlargest(k * 2, 'delta')  # extra for table
+        top_improved = sub.nlargest(k * 2, 'delta')
         top_degraded = sub.nsmallest(k, 'delta')
 
         print(f"\n{'='*90}")
@@ -329,7 +297,6 @@ def main():
             print(f"{sid:>50s} {row[single_col]:8.2f} {row[joint_col]:8.2f} "
                   f"{row['delta']:+8.2f} {row['pct']:+7.1f}%")
 
-        # Overall stats
         n_improved = (sub['delta'] > 0).sum()
         print(f"\nOverall: {n_improved}/{len(sub)} shapes improved ({n_improved/len(sub)*100:.1f}%), "
               f"mean Δ = {sub['delta'].mean():.3f}, median Δ = {sub['delta'].median():.3f}")
@@ -344,7 +311,6 @@ def main():
         sub = wide[[single_col, joint_col]].dropna()
         sub['delta'] = sub[single_col] - sub[joint_col]
 
-        # Top improved
         top = sub.nlargest(k, 'delta')
         shapes_info = [(path, row[single_col], row[joint_col], row['delta'])
                        for path, row in top.iterrows()]
@@ -355,9 +321,8 @@ def main():
         plt.close(fig)
         print(f"  Saved {decoder_type}_most_improved.png")
 
-        # Top degraded (if any)
         bot = sub.nsmallest(k, 'delta')
-        bot = bot[bot['delta'] < 0]  # only actual degradations
+        bot = bot[bot['delta'] < 0]
         if len(bot) > 0:
             shapes_info = [(path, row[single_col], row[joint_col], row['delta'])
                            for path, row in bot.iterrows()]
@@ -368,7 +333,6 @@ def main():
             plt.close(fig)
             print(f"  Saved {decoder_type}_most_degraded.png")
 
-        # Shapes where SDF-only completely fails but joint succeeds
         if decoder_type == 'sdf':
             rescue = sub[(sub[single_col] > 50) & (sub[joint_col] < 10)]
             rescue = rescue.sort_values(single_col, ascending=False).head(k)

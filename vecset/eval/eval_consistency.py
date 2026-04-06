@@ -13,14 +13,14 @@ Two modes:
   --source encode : encode val set shapes through the AE encoder
 
 Usage (flow):
-    python eval_consistency.py \
+    python eval/eval_consistency.py \
         --ae_config configs/pointnet_both_surfel_crosscons_unified.yaml \
         --ae_ckpt output/ae/pointnet_both_surfel_crosscons_unified/checkpoint-999.pth \
         --flow_ckpt output/flow/unified_ep999/checkpoint-999.pth \
         --source flow --n_samples 500 --resolution 128
 
 Usage (encode):
-    python eval_consistency.py \
+    python eval/eval_consistency.py \
         --ae_config configs/pointnet_both_surfel_crosscons_unified.yaml \
         --ae_ckpt output/ae/pointnet_both_surfel_crosscons_unified/checkpoint-999.pth \
         --source encode --resolution 128
@@ -30,11 +30,11 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 
 import numpy as np
 import torch
 import trimesh
-from skimage.measure import marching_cubes
 from tqdm import tqdm
 from omegaconf import OmegaConf
 
@@ -42,64 +42,8 @@ from models.rectified_flow import RectifiedFlow
 from utils.config import load_config
 from utils.shapenet import ShapeNet
 from utils.model_builder import build_model, load_checkpoint, is_vecset, encode as model_encode, decode_sdf, decode_pc
+from utils.geometry import build_grid, extract_mesh, chamfer_l2sq, sample_mesh_points
 import models as model_registry
-
-
-# ── Helpers ──────────────────────────────────────────────────────────────────
-
-def build_grid(resolution, device):
-    lin = torch.linspace(-1.0, 1.0, resolution, device=device)
-    grid = torch.stack(torch.meshgrid(lin, lin, lin, indexing='ij'), dim=-1)
-    return grid.reshape(-1, 3)
-
-
-def query_sdf_chunked(sdf_decoder, latent, grid, chunk_size=64**3):
-    """Query SDF decoder in chunks to avoid OOM."""
-    sdf_chunks = []
-    for i in range(0, grid.shape[0], chunk_size):
-        chunk = grid[i:i+chunk_size].unsqueeze(0)
-        sdf_chunks.append(sdf_decoder(latent, chunk).cpu())
-    return torch.cat(sdf_chunks, dim=1)
-
-
-def extract_mesh(sdf_vol, resolution):
-    """Marching cubes on SDF volume, rescale to [-1, 1]."""
-    if sdf_vol.min() >= 0 or sdf_vol.max() <= 0:
-        return None
-    verts, faces, _, _ = marching_cubes(sdf_vol, level=0.0)
-    verts = verts / (resolution - 1) * 2.0 - 1.0
-    return trimesh.Trimesh(vertices=verts, faces=faces, process=False)
-
-
-def remap_old_keys(state):
-    """Remap old encoder key names (conv1→convs.0 etc.)."""
-    if 'encoder.conv1.weight' not in state:
-        return state
-    remap = {}
-    for k, v in state.items():
-        nk = k
-        for i, old_i in enumerate(['1', '2', '3']):
-            nk = nk.replace(f'encoder.conv{old_i}.', f'encoder.convs.{i}.')
-            nk = nk.replace(f'encoder.bn{old_i}.', f'encoder.bns.{i}.')
-        nk = nk.replace('encoder.bn4.', 'encoder.bn_fc.')
-        remap[nk] = v
-    return remap
-
-
-def chamfer_l2sq(pred, gt):
-    """Bidirectional Chamfer distance (L2² × 10³) between two point clouds.
-
-    Args:
-        pred: [N, 3] numpy array
-        gt:   [M, 3] numpy array
-    Returns:
-        float — CD value
-    """
-    pred_t = torch.from_numpy(pred).float().unsqueeze(0)
-    gt_t = torch.from_numpy(gt).float().unsqueeze(0)
-    dist = torch.cdist(pred_t, gt_t)  # [1, N, M]
-    cd = (dist.min(2)[0].pow(2).mean() + dist.min(1)[0].pow(2).mean()).item()
-    return cd * 1e3
 
 
 # ── Main ─────────────────────────────────────────────────────────────────────
@@ -253,9 +197,7 @@ def main():
                 n_skipped += 1
                 continue
 
-            mesh_pts, _ = trimesh.sample.sample_surface(mesh, args.n_points)
-            mesh_pts = mesh_pts.astype(np.float32)
-
+            mesh_pts = sample_mesh_points(mesh, args.n_points)
             cd = chamfer_l2sq(pc_xyz, mesh_pts)
             cd_vals.append(cd)
 

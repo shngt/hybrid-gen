@@ -12,78 +12,25 @@ Output layout:
     ...
 
 Usage:
-    python visualize_comparison.py [--n_shapes 12] [--resolution 128] [--seed 0]
+    python viz/visualize_comparison.py [--n_shapes 12] [--resolution 128] [--seed 0]
 """
 
 import argparse
-import sys
 from pathlib import Path
 
 import numpy as np
 import torch
 import trimesh
-from skimage.measure import marching_cubes
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from mpl_toolkits.mplot3d import Axes3D   # noqa: F401
 from tqdm import tqdm
 
-sys.path.insert(0, str(Path(__file__).parent))
-import models as model_registry
 from utils.config import load_config
 from utils.shapenet import ShapeNet
-
-
-# ── Helpers (shared with evaluate_mesh.py) ────────────────────────────────────
-
-def build_grid(resolution, device):
-    lin = torch.linspace(-1.0, 1.0, resolution, device=device)
-    grid = torch.stack(torch.meshgrid(lin, lin, lin, indexing='ij'), dim=-1)
-    return grid.reshape(-1, 3)
-
-
-def query_sdf_grid(model, latent, resolution, device, chunk=100_000):
-    grid_pts = build_grid(resolution, device)
-    sdf_vals = []
-    with torch.no_grad():
-        for i in range(0, grid_pts.shape[0], chunk):
-            q   = grid_pts[i:i+chunk].unsqueeze(0)
-            lat = latent.unsqueeze(0)
-            sdf_vals.append(model.sdf_decoder(lat, q).squeeze(0))
-    sdf = torch.cat(sdf_vals).reshape(resolution, resolution, resolution)
-    return sdf.cpu().numpy()
-
-
-def extract_mesh(sdf_vol, resolution):
-    if sdf_vol.min() >= 0 or sdf_vol.max() <= 0:
-        return None
-    verts, faces, _, _ = marching_cubes(sdf_vol, level=0.0)
-    verts = verts / (resolution - 1) * 2.0 - 1.0
-    return trimesh.Trimesh(vertices=verts, faces=faces, process=False)
-
-
-def load_model(config_path, resume, device):
-    cfg = load_config(config_path)
-    model = model_registry.__dict__[cfg.model.arch](
-        pc_size=cfg.model.point_cloud_size,
-        num_pc_points=cfg.decoder.num_pc_points,
-        use_checkpoint=cfg.model.use_checkpoint,
-        use_normals=cfg.model.use_normals,
-        latent_dim=cfg.model.latent_dim,
-        enc_dims=list(cfg.model.enc_dims),
-        enc_fc_dim=cfg.model.enc_fc_dim,
-        sdf_hidden_dim=cfg.model.sdf_hidden_dim,
-        n_sdf_layers=cfg.model.n_sdf_layers,
-        sdf_dropout=cfg.model.sdf_dropout,
-        sdf_skip_layer=cfg.model.sdf_skip_layer,
-        pc_hidden_dim=cfg.model.pc_hidden_dim,
-    ).to(device)
-    model.eval()
-    ckpt  = torch.load(resume, map_location='cpu', weights_only=False)
-    state = ckpt.get('model', ckpt)
-    model.load_state_dict(state, strict=True)
-    return model
+from utils.model_builder import build_model, load_checkpoint, encode as model_encode
+from utils.geometry import query_sdf_grid, extract_mesh, sample_mesh_points
 
 
 # ── Rendering ─────────────────────────────────────────────────────────────────
@@ -106,8 +53,7 @@ def scatter3d(ax, pts, color, alpha=0.3, s=0.3):
 def mesh_to_pts(mesh, n=4096):
     if mesh is None or len(mesh.faces) == 0:
         return None
-    pts, _ = trimesh.sample.sample_surface(mesh, n)
-    return pts.astype(np.float32)
+    return sample_mesh_points(mesh, n)
 
 
 def render_comparison(gt_pts, sdf_mesh, both_mesh, out_png, shape_id):
@@ -148,6 +94,8 @@ def main():
     parser.add_argument('--resolution', type=int,   default=128)
     parser.add_argument('--seed',       type=int,   default=42)
     parser.add_argument('--data_folder', default='../data/shapenet_npz')
+    parser.add_argument('--sdf_config', default='configs/pointnet_sdf.yaml')
+    parser.add_argument('--both_config', default='configs/pointnet_both.yaml')
     parser.add_argument('--sdf_ckpt',   default='output/ae/pointnet_sdf/checkpoint-499.pth')
     parser.add_argument('--both_ckpt',  default='output/ae/pointnet_both/checkpoint-499.pth')
     parser.add_argument('--out_dir',    default='output/comparison')
@@ -158,8 +106,15 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
 
     print('Loading models...')
-    model_sdf  = load_model('configs/pointnet_sdf.yaml',  args.sdf_ckpt,  device)
-    model_both = load_model('configs/pointnet_both.yaml', args.both_ckpt, device)
+    sdf_cfg = load_config(args.sdf_config)
+    model_sdf = build_model(sdf_cfg, device)
+    load_checkpoint(model_sdf, args.sdf_ckpt)
+    model_sdf.eval()
+
+    both_cfg = load_config(args.both_config)
+    model_both = build_model(both_cfg, device)
+    load_checkpoint(model_both, args.both_ckpt)
+    model_both.eval()
 
     dataset = ShapeNet(
         split='val',
@@ -174,27 +129,28 @@ def main():
     indices = rng.choice(len(dataset), size=min(args.n_shapes, len(dataset)), replace=False)
     indices = sorted(indices)
 
-    print(f'Rendering {len(indices)} shapes at {args.resolution}³...')
+    print(f'Rendering {len(indices)} shapes at {args.resolution}^3...')
 
     for rank, idx in enumerate(tqdm(indices)):
         batch    = dataset[idx]
         surface  = batch[2].unsqueeze(0).to(device)   # [1, N, 3]
         gt_pts   = batch[3].numpy()                    # [4096, 3]
+        surface_normals = batch[4].unsqueeze(0).to(device)
         shape_id = Path(batch[6]).stem
 
         shape_dir = out_dir / f'shape_{rank:03d}_{shape_id}'
         shape_dir.mkdir(exist_ok=True)
 
         with torch.no_grad():
-            lat_sdf  = model_sdf.encoder(surface)
-            lat_both = model_both.encoder(surface)
+            lat_sdf  = model_encode(model_sdf, surface, surface_normals, sdf_cfg.model.use_normals)
+            lat_both = model_encode(model_both, surface, surface_normals, both_cfg.model.use_normals)
 
         # SDF-only mesh
-        sdf_vol  = query_sdf_grid(model_sdf,  lat_sdf[0],  args.resolution, device)
+        sdf_vol  = query_sdf_grid(model_sdf, lat_sdf, args.resolution, device)
         sdf_mesh = extract_mesh(sdf_vol, args.resolution)
 
         # Both mesh
-        both_vol  = query_sdf_grid(model_both, lat_both[0], args.resolution, device)
+        both_vol  = query_sdf_grid(model_both, lat_both, args.resolution, device)
         both_mesh = extract_mesh(both_vol, args.resolution)
 
         # Save meshes
@@ -216,22 +172,22 @@ def main():
     n_cols = 3
     n_rows = summary_shapes
     fig = plt.figure(figsize=(n_cols * 3, n_rows * 3))
-    fig.suptitle('GT  |  SDF-only  |  Both   (ep 499, MC 128³)', fontsize=11)
+    fig.suptitle('GT  |  SDF-only  |  Both   (ep 499, MC 128^3)', fontsize=11)
 
     for rank in range(summary_shapes):
         idx      = indices[rank]
         batch    = dataset[idx]
         surface  = batch[2].unsqueeze(0).to(device)
         gt_pts   = batch[3].numpy()
-        shape_id = Path(batch[6]).stem
+        surface_normals = batch[4].unsqueeze(0).to(device)
 
         with torch.no_grad():
-            lat_sdf  = model_sdf.encoder(surface)
-            lat_both = model_both.encoder(surface)
+            lat_sdf  = model_encode(model_sdf, surface, surface_normals, sdf_cfg.model.use_normals)
+            lat_both = model_encode(model_both, surface, surface_normals, both_cfg.model.use_normals)
 
-        sdf_vol   = query_sdf_grid(model_sdf,  lat_sdf[0],  args.resolution, device)
-        both_vol  = query_sdf_grid(model_both, lat_both[0], args.resolution, device)
-        sdf_mesh  = extract_mesh(sdf_vol,  args.resolution)
+        sdf_vol   = query_sdf_grid(model_sdf, lat_sdf, args.resolution, device)
+        both_vol  = query_sdf_grid(model_both, lat_both, args.resolution, device)
+        sdf_mesh  = extract_mesh(sdf_vol, args.resolution)
         both_mesh = extract_mesh(both_vol, args.resolution)
         sdf_pts   = mesh_to_pts(sdf_mesh)
         both_pts  = mesh_to_pts(both_mesh)

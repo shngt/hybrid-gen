@@ -8,7 +8,7 @@ Pipeline per shape:
   5. Compute bidirectional Chamfer distance to GT surface points
 
 Usage:
-    python evaluate_mesh.py configs/pointnet_both.yaml \
+    python eval/evaluate_mesh.py configs/pointnet_both.yaml \
         data.folder=/path/to/shapenet_npz \
         resume=output/ae/pointnet_both/checkpoint-499.pth \
         [--resolution 64] [--n_points 8192] [--split val]
@@ -21,73 +21,13 @@ from pathlib import Path
 
 import numpy as np
 import torch
-import trimesh
-from skimage.measure import marching_cubes
 from tqdm import tqdm
 
-sys.path.insert(0, str(Path(__file__).parent))
 import models as model_registry
 from utils.config import load_config, save_config
 from utils.shapenet import ShapeNet
 from utils.model_builder import build_model, load_checkpoint, is_vecset, encode as model_encode, decode_sdf
-import utils.misc as misc
-
-
-# ── Helpers ────────────────────────────────────────────────────────────────────
-
-def build_grid(resolution: int, device: torch.device) -> torch.Tensor:
-    """Return [N^3, 3] query grid spanning [-1, 1]^3."""
-    lin = torch.linspace(-1.0, 1.0, resolution, device=device)
-    grid = torch.stack(torch.meshgrid(lin, lin, lin, indexing='ij'), dim=-1)
-    return grid.reshape(-1, 3)
-
-
-def query_sdf_grid(model, latent: torch.Tensor, resolution: int,
-                   device: torch.device, chunk: int = 100_000) -> np.ndarray:
-    """Query model SDF decoder on a dense grid; returns [N, N, N] numpy array.
-
-    latent: [1, D] for PointNet or [1, M, D] for VecSet (batched).
-    """
-    grid_pts = build_grid(resolution, device)   # [N^3, 3]
-    sdf_vals = []
-    with torch.no_grad():
-        for i in range(0, grid_pts.shape[0], chunk):
-            q = grid_pts[i:i+chunk].unsqueeze(0)          # [1, chunk, 3]
-            sdf_vals.append(decode_sdf(model, latent, q).squeeze(0))
-    sdf = torch.cat(sdf_vals).reshape(resolution, resolution, resolution)
-    return sdf.cpu().numpy()
-
-
-def extract_mesh(sdf_vol: np.ndarray, resolution: int) -> trimesh.Trimesh:
-    """Run marching cubes on SDF volume; rescale verts to [-1, 1]^3.
-
-    Keeps only the largest connected component to remove floaters.
-    """
-    if sdf_vol.min() >= 0 or sdf_vol.max() <= 0:
-        return None   # no zero crossing — skip degenerate shapes
-    verts, faces, _, _ = marching_cubes(sdf_vol, level=0.0)
-    # voxel index → world coordinate in [-1, 1]
-    verts = verts / (resolution - 1) * 2.0 - 1.0
-    mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
-    # Keep largest connected component
-    components = mesh.split(only_watertight=False)
-    if len(components) > 1:
-        mesh = max(components, key=lambda m: len(m.faces))
-    return mesh
-
-
-def sample_mesh_points(mesh: trimesh.Trimesh, n: int) -> np.ndarray:
-    pts, _ = trimesh.sample.sample_surface(mesh, n)
-    return pts.astype(np.float32)
-
-
-def chamfer(pred: np.ndarray, gt: np.ndarray) -> float:
-    """Bidirectional Chamfer distance, L2² × 10³ — matches DeepSDF reporting convention."""
-    pred_t = torch.from_numpy(pred).float().unsqueeze(0)   # [1, N, 3]
-    gt_t   = torch.from_numpy(gt).float().unsqueeze(0)     # [1, M, 3]
-    dist   = torch.cdist(pred_t, gt_t)                     # [1, N, M]  (L2 distances)
-    cd_l2sq = (dist.min(2)[0].pow(2).mean() + dist.min(1)[0].pow(2).mean()).item()
-    return cd_l2sq * 1e3
+from utils.geometry import build_grid, query_sdf_grid, extract_mesh, sample_mesh_points, chamfer_l2sq
 
 
 # ── Main ───────────────────────────────────────────────────────────────────────
@@ -173,7 +113,7 @@ def main():
         if eval_pc:
             pc_out = model.pc_decoder(latent).squeeze(0).detach().cpu()
             pred_pts = pc_out[:, :3].numpy()  # [n_points, 3] (drop normals if surfel)
-            pc_chamfer_vals.append(chamfer(pred_pts, gt_pc))
+            pc_chamfer_vals.append(chamfer_l2sq(pred_pts, gt_pc))
 
         # SDF decoder evaluation (marching cubes)
         if eval_sdf:
@@ -185,7 +125,7 @@ def main():
                 continue
 
             pred_pts = sample_mesh_points(mesh, cli.n_points)
-            sdf_chamfer_vals.append(chamfer(pred_pts, gt_pc))
+            sdf_chamfer_vals.append(chamfer_l2sq(pred_pts, gt_pc))
 
     # ── Report ────────────────────────────────────────────────────────────────
     def _report(arr, mode_label, suffix):
