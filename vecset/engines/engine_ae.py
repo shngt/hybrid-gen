@@ -212,6 +212,18 @@ def cross_decoder_consistency(model, latent, pc_pred, lambda_normal,
     return loss, norm_align
 
 
+def _latent_grad_norm(loss, latent):
+    """L2 norm of ∂loss/∂latent. Probes how hard `loss` pulls the shared encoder
+    output — the fair comparison across loss terms. Returns 0.0 if the loss
+    doesn't actually touch `latent` (e.g. non-bidirectional cross-consistency
+    detaches it, in which case this is a useful signal in itself).
+    """
+    if loss is None:
+        return 0.0
+    g = torch.autograd.grad(loss, latent, retain_graph=True, allow_unused=True)[0]
+    return 0.0 if g is None else g.detach().float().norm().item()
+
+
 def _compute_sdf_losses(output, labels, points, n_query, n_surf, n_vol,
                         criterion, lambda_near, lambda_eikonal,
                         use_eikonal, use_consistency, sdf_clamp,
@@ -428,6 +440,35 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             print("Loss is {}, stopping training".format(loss_value))
             sys.exit(1)
 
+        # Per-loss grad norms wrt the shared latent (debug). Must run BEFORE
+        # backward — the scaler frees the graph. Gated by flag + stride to
+        # keep cost low (one autograd.grad per loss term on logging steps only).
+        grad_norms = None
+        log_grad_norms = getattr(args.decoder, 'log_grad_norms', False)
+        if (log_grad_norms and log_writer is not None
+                and (data_iter_step + 1) % (accum_iter * print_freq) == 0
+                and 'latent' in outputs):
+            latent = outputs['latent']
+            grad_norms = {}
+            if sdf_losses:
+                # Break SDF down so we can see if eikonal / recon dominate individually
+                grad_norms['sdf_vol']     = _latent_grad_norm(sdf_losses['vol'], latent)
+                grad_norms['sdf_near']    = _latent_grad_norm(lambda_near * sdf_losses['near'], latent)
+                grad_norms['sdf_surface'] = _latent_grad_norm(sdf_losses['surface'], latent)
+                if use_eikonal:
+                    grad_norms['sdf_eikonal'] = _latent_grad_norm(
+                        lambda_eikonal * sdf_losses['eikonal'], latent)
+            if 'pc' in active:
+                grad_norms['pc'] = _latent_grad_norm(lambda_pc * loss_pc, latent)
+            if loss_occ is not None:
+                grad_norms['occ'] = _latent_grad_norm(lambda_occ * loss_occ, latent)
+            if cross_consistency_loss is not None:
+                grad_norms['cross_cons'] = _latent_grad_norm(
+                    lambda_consistency * cross_consistency_loss, latent)
+            if sdf_occ_cons_loss is not None:
+                grad_norms['sdf_occ_cons'] = _latent_grad_norm(
+                    sdf_occ_cons_weight * sdf_occ_cons_loss, latent)
+
         loss /= accum_iter
         loss_scaler(loss, optimizer, clip_grad=max_norm,
                     parameters=model.parameters(), create_graph=False,
@@ -491,6 +532,9 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                 log_writer.add_scalar('train/loss_sdf_occ_cons', sdf_occ_cons_loss.item(), epoch_1000x)
                 log_writer.add_scalar('train/sdf_occ_alpha', alpha, epoch_1000x)
                 log_writer.add_scalar('train/sdf_occ_pseudo_mean', sdf_occ_pseudo_mean.item(), epoch_1000x)
+            if grad_norms is not None:
+                for k, v in grad_norms.items():
+                    log_writer.add_scalar(f'train/grad_norm_{k}', v, epoch_1000x)
 
     metric_logger.synchronize_between_processes()
     print("Averaged stats:", metric_logger)
