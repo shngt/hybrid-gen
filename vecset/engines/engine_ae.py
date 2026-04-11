@@ -108,6 +108,63 @@ def _build_sdf_inputs(points, surface, use_eikonal, use_consistency,
     return points_all, surface_for_norm
 
 
+def sdf_occ_consistency(model, latent, occ_logits, alpha, resolution=64,
+                        block_size=8192):
+    """SDF–Occupancy consistency: encourage agreement between SDF and occ decoders.
+
+    O_pseudo(x) = sigmoid(-α · S(x))   (negative SDF → high occupancy)
+    L = BCE(sigmoid(occ_logits), O_pseudo)
+
+    Args:
+        model:      model (or model.module for DDP) — needs .sdf_decoder
+        latent:     [B, latent_dim] encoder output
+        occ_logits: [B, 1, R_occ, R_occ, R_occ] occupancy decoder logits
+        alpha:      temperature scalar for sigmoid sharpening
+        resolution: grid resolution to query SDF on (matched to occ grid)
+        block_size: chunk size for SDF queries to limit memory
+
+    Returns:
+        loss:        scalar BCE loss
+        mean_pseudo: mean of O_pseudo (for logging / sanity check)
+    """
+    B = latent.shape[0]
+    device = latent.device
+
+    # Build regular grid in [-1, 1]³
+    coords = torch.linspace(-1, 1, resolution, device=device)
+    gx, gy, gz = torch.meshgrid(coords, coords, coords, indexing='ij')
+    grid_pts = torch.stack([gx, gy, gz], dim=-1).reshape(1, -1, 3)  # [1, R³, 3]
+    grid_pts = grid_pts.expand(B, -1, -1)  # [B, R³, 3]
+
+    # Query SDF decoder (chunked for memory)
+    sdf_decoder = model.module.sdf_decoder if hasattr(model, 'module') else model.sdf_decoder
+    n_pts = grid_pts.shape[1]
+    sdf_chunks = []
+    for i in range(0, n_pts, block_size):
+        sdf_chunks.append(sdf_decoder(latent, grid_pts[:, i:i+block_size]))
+    sdf_vals = torch.cat(sdf_chunks, dim=1)  # [B, R³]
+
+    # Pseudo-occupancy from SDF: negative inside → high occupancy
+    o_pseudo = torch.sigmoid(-alpha * sdf_vals)  # [B, R³]
+    o_pseudo = o_pseudo.view(B, 1, resolution, resolution, resolution)
+
+    # Resize occ grid if resolution differs
+    R_occ = occ_logits.shape[-1]
+    if R_occ != resolution:
+        occ_logits = F.interpolate(occ_logits, size=resolution, mode='trilinear',
+                                   align_corners=True)
+
+    # BCE between occ decoder's prediction and pseudo target
+    o_pred = torch.sigmoid(occ_logits)  # [B, 1, R, R, R]
+    loss = F.binary_cross_entropy(o_pred, o_pseudo.detach().clamp(1e-6, 1-1e-6))
+
+    # Also allow gradient to flow through SDF decoder via o_pseudo
+    loss_sdf = F.binary_cross_entropy(o_pred.detach(), o_pseudo.clamp(1e-6, 1-1e-6))
+    loss = loss + loss_sdf
+
+    return loss, o_pseudo.mean()
+
+
 def cross_decoder_consistency(model, latent, pc_pred, lambda_normal,
                               n_subsample=1024, bidirectional=False):
     """Cross-decoder consistency: align PC decoder normals with SDF gradients.
@@ -244,6 +301,19 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     if use_consistency and epoch < consistency_start_epoch:
         use_consistency = False
     lambda_normal    = args.decoder.lambda_normal
+    # SDF-Occ consistency config
+    sdf_occ_cons_start = getattr(args.decoder, 'sdf_occ_consistency_start_epoch', 500)
+    sdf_occ_cons_weight = getattr(args.decoder, 'sdf_occ_consistency_weight',
+                                  getattr(args.decoder, 'lambda_consistency', 1.0))
+    alpha_start = getattr(args.decoder, 'alpha_start', 5.0)
+    alpha_end = getattr(args.decoder, 'alpha_end', 50.0)
+    alpha_anneal_epochs = getattr(args.decoder, 'alpha_anneal_epochs', 500)
+    use_sdf_occ_cons = (use_occ and 'sdf' in active and 'occ' in active
+                        and epoch >= sdf_occ_cons_start)
+    if use_sdf_occ_cons:
+        epochs_since = epoch - sdf_occ_cons_start
+        alpha = (alpha_start + (alpha_end - alpha_start) * (epochs_since / alpha_anneal_epochs)
+                 if epochs_since < alpha_anneal_epochs else alpha_end)
     use_normals      = args.model.use_normals
     bidirectional_consistency = getattr(args.decoder, 'bidirectional_consistency', False)
     lambda_consistency = getattr(args.decoder, 'lambda_consistency', 1.0)
@@ -331,6 +401,15 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                     bidirectional=bidirectional_consistency,
                 )
 
+            # SDF-Occ consistency: align SDF and occupancy decoders
+            sdf_occ_cons_loss = None
+            if use_sdf_occ_cons and 'occ' in outputs:
+                occ_log = outputs['occ'] if loss_occ is not None else outputs['occ']
+                sdf_occ_cons_loss, sdf_occ_pseudo_mean = sdf_occ_consistency(
+                    model, outputs['latent'], occ_log, alpha,
+                    resolution=getattr(args.decoder, 'voxel_resolution', 64),
+                )
+
             # Assemble total loss from active decoders
             loss = None
             if 'sdf' in active:
@@ -341,6 +420,8 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                 loss = lambda_occ * loss_occ if loss is None else loss + lambda_occ * loss_occ
             if cross_consistency_loss is not None:
                 loss = loss + lambda_consistency * cross_consistency_loss
+            if sdf_occ_cons_loss is not None:
+                loss = loss + sdf_occ_cons_weight * sdf_occ_cons_loss
 
         loss_value = loss.item()
         if not math.isfinite(loss_value):
@@ -375,6 +456,10 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                                  loss_cross_norm_align=cross_norm_align.item())
         if loss_occ is not None:
             metric_logger.update(loss_occ=loss_occ.item())
+        if sdf_occ_cons_loss is not None:
+            metric_logger.update(loss_sdf_occ_cons=sdf_occ_cons_loss.item(),
+                                 sdf_occ_alpha=alpha,
+                                 sdf_occ_pseudo_mean=sdf_occ_pseudo_mean.item())
 
         max_lr = max(g["lr"] for g in optimizer.param_groups)
         metric_logger.update(lr=max_lr)
@@ -402,6 +487,10 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                 log_writer.add_scalar('train/loss_cross_norm_align', cross_norm_align.item(), epoch_1000x)
             if loss_occ is not None:
                 log_writer.add_scalar('train/loss_occ', loss_occ.item(), epoch_1000x)
+            if sdf_occ_cons_loss is not None:
+                log_writer.add_scalar('train/loss_sdf_occ_cons', sdf_occ_cons_loss.item(), epoch_1000x)
+                log_writer.add_scalar('train/sdf_occ_alpha', alpha, epoch_1000x)
+                log_writer.add_scalar('train/sdf_occ_pseudo_mean', sdf_occ_pseudo_mean.item(), epoch_1000x)
 
     metric_logger.synchronize_between_processes()
     print("Averaged stats:", metric_logger)
@@ -477,6 +566,14 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             loss_vx = occ_criterion(occ_logits, occ_target).item()
             loss_value += lambda_occ * loss_vx
             metric_logger.update(loss_occ=loss_vx)
+            # IoU: quick per-batch estimate to catch occ decoder collapse early
+            with torch.no_grad():
+                pred = (torch.sigmoid(occ_logits) > 0.5)
+                gt   = occ_target > 0.5
+                inter = (pred & gt).float().sum()
+                union = (pred | gt).float().sum()
+                iou = (inter / union).item() if union > 0 else 1.0
+            metric_logger.update(occ_iou=iou)
 
         metric_logger.update(loss=loss_value)
 
@@ -494,5 +591,7 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             log_writer.add_scalar('val/loss_chamfer', stats['loss_chamfer'], epoch)
         if 'loss_occ' in stats:
             log_writer.add_scalar('val/loss_occ', stats['loss_occ'], epoch)
+        if 'occ_iou' in stats:
+            log_writer.add_scalar('val/occ_iou', stats['occ_iou'], epoch)
 
     return stats

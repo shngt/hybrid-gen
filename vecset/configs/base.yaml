@@ -56,6 +56,12 @@ decoder:
   voxel_base_channels: 256   # base channel count in occupancy decoder (halved each upsample)
   occ_decoder_type: none     # none | film | dcgan | legacy — selects occupancy decoder variant
   lambda_occ: 1.0            # weight on occupancy BCE loss
+  # SDF-Occ consistency loss (requires both sdf and occ in active)
+  sdf_occ_consistency_start_epoch: 1001  # epoch at which SDF-occ consistency activates
+  sdf_occ_consistency_weight: 1.0       # weight on SDF-occ consistency loss
+  alpha_start: 5.0                      # sigmoid temperature at activation epoch
+  alpha_end: 50.0                       # sigmoid temperature after annealing
+  alpha_anneal_epochs: 500              # epochs to anneal alpha (from start_epoch)
 
 # ── Data ──────────────────────────────────────────────────────────────────────
 data:

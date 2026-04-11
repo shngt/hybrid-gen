@@ -230,7 +230,8 @@ class OccGridDecoderFiLM(nn.Module):
         )
 
         # Upsample stack: 4³ → 8³ → 16³ → 32³ → 64³
-        ch = [C, C, C // 2, C // 4, C // 8]
+        C2 = C // 2
+        ch = [C, C2, C2, C2, C2]
         blocks = []
         for i in range(4):
             blocks.append(nn.Sequential(
@@ -275,7 +276,8 @@ class OccGridDecoderDCGAN(nn.Module):
         self.fc = nn.Linear(latent_dim, C * 4 * 4 * 4)
 
         # Upsample stack: 4³ → 8³ → 16³ → 32³ → 64³
-        ch = [C, C, C // 2, C // 4, C // 8]
+        C2 = C // 2
+        ch = [C, C2, C2, C2, C2]
         blocks = []
         for i in range(4):
             blocks.append(nn.Sequential(
