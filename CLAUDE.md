@@ -41,26 +41,31 @@ Configs: `pointnet_{sdf,pc,both_surfel,both_surfel_crosscons_ramp}.yaml`, `vecse
 
 ## Key results (ShapeNet chairs val, 413 shapes, CD ×10³)
 
-Two consistency losses: cross-decoder (SDF↔PC) + SDF–Occ, both activate at epoch 500.
+Consistency variants: "cross cons" = SDF↔PC only; "both cons" = SDF↔PC + SDF↔Occ (both activate epoch 500).
 
 ### Point cloud decoder (direct)
 | Config | Epochs | CD Mean | CD Med | CD Std |
 |--------|--------|---------|--------|--------|
+| SDF + PC + occ (DCGAN) + cross cons λ=1.0 | 1000 | **2.85** | 2.08 | **2.81** |
+| SDF + PC + occ (DCGAN) + cross cons λ=0.5 | 1000 | 2.88 | 2.06 | 2.96 |
 | SDF + PC + occ (DCGAN) | 1000 | 2.89 | **2.05** | 2.89 |
-| SDF + PC + occ (DCGAN) + both cons λ=0.5 | 950 | 2.94 | 2.14 | 2.99 |
+| SDF + PC + occ (DCGAN) + both cons λ=0.5 | 1000 | 2.95 | 2.14 | 2.96 |
 | Crosscons step | 1000 | 2.96 | 2.19 | 3.32 |
 | SDF + PC + occ (DCGAN) + both cons λ=1.0 | 950 | 2.98 | 2.22 | 3.36 |
 
 ### SDF decoder (marching cubes 256³)
 | Config | Epochs | CD Mean | CD Med | CD Std |
 |--------|--------|---------|--------|--------|
-| Crosscons step | 1000 | **10.11** | 3.70 | 24.10 |
-| SDF + PC + occ (DCGAN) + both cons λ=0.5 | 950 | 14.02 | 3.80 | 31.35 |
+| SDF + PC + occ (DCGAN) + cross cons λ=0.5 | 1000 | **9.29** | 3.50 | **21.81** |
+| Crosscons step | 1000 | 10.11 | 3.70 | 24.10 |
+| SDF + PC + occ (DCGAN) + cross cons λ=1.0 | 1000 | 10.47 | 3.77 | 23.57 |
+| SDF + PC + occ (DCGAN) + both cons λ=0.5 | 1000 | 14.58 | 3.98 | 31.91 |
 | SDF + PC + occ (DCGAN) | 1000 | 17.27 | **3.47** | 40.89 |
 | SDF + PC + occ (DCGAN) + both cons λ=1.0 | 950 | 77.27 | 29.68 | 101.50 |
 
-Note: λ=1.0 consistency destroys SDF quality; λ=0.5 is a better trade-off.
-Configs: `chairs_both_dcgan`, `chairs_both_dcgan_cons500{,_wt0.5}`.
+Key findings: cross-cons only (no SDF-Occ) is best for SDF quality; adding SDF-Occ consistency hurts.
+λ=1.0 both-cons destroys SDF; λ=0.5 cross-cons is the best overall trade-off.
+Configs: `chairs_both_dcgan`, `chairs_both_dcgan_cons500{,_wt0.5,_xonly,_wt0.5_xonly}`.
 
 ## Monitoring
 ```bash
