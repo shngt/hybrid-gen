@@ -109,60 +109,141 @@ def _build_sdf_inputs(points, surface, use_eikonal, use_consistency,
 
 
 def sdf_occ_consistency(model, latent, occ_logits, alpha, resolution=64,
-                        block_size=8192):
-    """SDF–Occupancy consistency: encourage agreement between SDF and occ decoders.
+                        block_size=8192, lambda_normal=1.0):
+    """SDF–Occupancy consistency: extract surface faces from occ grid, compute
+    Chamfer + normal alignment with SDF, matching the PC↔SDF formulation.
 
-    O_pseudo(x) = sigmoid(-α · S(x))   (negative SDF → high occupancy)
-    L = BCE(sigmoid(occ_logits), O_pseudo)
+    Extracts surface faces (grid cell boundaries where occ changes) and for each
+    face computes: SDF(center)² + λ * ||face_normal - ∇SDF/||∇SDF||||²,
+    weighted by edge sharpness (confidence in the occupancy boundary).
+
+    This avoids pulling the SDF's far-field behavior, focusing only on the surface.
 
     Args:
         model:      model (or model.module for DDP) — needs .sdf_decoder
         latent:     [B, latent_dim] encoder output
         occ_logits: [B, 1, R_occ, R_occ, R_occ] occupancy decoder logits
-        alpha:      temperature scalar for sigmoid sharpening
-        resolution: grid resolution to query SDF on (matched to occ grid)
-        block_size: chunk size for SDF queries to limit memory
+        alpha:      (unused, kept for config compatibility)
+        resolution: grid resolution (used for matching occ_logits if needed)
+        block_size: chunk size for SDF queries
+        lambda_normal: weight for normal alignment term
 
     Returns:
-        loss:        scalar BCE loss
-        mean_pseudo: mean of O_pseudo (for logging / sanity check)
+        loss:        scalar loss (SDF² + λ*norm_align, weighted by sharpness)
+        mean_pseudo: mean SDF at face centers (for logging)
     """
     B = latent.shape[0]
     device = latent.device
+    R = occ_logits.shape[-1]  # Use actual occ grid resolution
 
-    # Build regular grid in [-1, 1]³
-    coords = torch.linspace(-1, 1, resolution, device=device)
-    gx, gy, gz = torch.meshgrid(coords, coords, coords, indexing='ij')
-    grid_pts = torch.stack([gx, gy, gz], dim=-1).reshape(1, -1, 3)  # [1, R³, 3]
-    grid_pts = grid_pts.expand(B, -1, -1)  # [B, R³, 3]
+    # Parse occ probabilities
+    o_prob = torch.sigmoid(occ_logits.squeeze(1))  # [B, R, R, R]
 
-    # Query SDF decoder (chunked for memory)
+    # Extract surface faces where occupancy changes. For efficiency, sample
+    # ~2k faces per batch with highest sharpness (boundary confidence).
+    grid_coords = torch.linspace(-1, 1, R, device=device)
+    face_centers_batch = []
+    face_normals_batch = []
+    face_weights_batch = []
+    n_faces_target = 2048  # Target face count per batch
+
+    for b in range(B):
+        centers_all = []
+        normals_all = []
+        weights_all = []
+
+        # X-axis boundaries
+        diff_x = (o_prob[b, 1:, :, :] - o_prob[b, :-1, :, :]).abs()  # [R-1, R, R]
+        for i in range(R - 1):
+            x_face = (grid_coords[i] + grid_coords[i+1]) / 2
+            yy, zz = torch.meshgrid(grid_coords, grid_coords, indexing='ij')
+            c = torch.stack([torch.full_like(yy, x_face), yy, zz], dim=-1)  # [R, R, 3]
+            n = torch.zeros_like(c)
+            n[..., 0] = 1.0
+            w = diff_x[i]  # [R, R]
+            centers_all.append(c.view(-1, 3))
+            normals_all.append(n.view(-1, 3))
+            weights_all.append(w.view(-1))
+
+        # Y-axis boundaries
+        diff_y = (o_prob[b, :, 1:, :] - o_prob[b, :, :-1, :]).abs()  # [R, R-1, R]
+        for j in range(R - 1):
+            y_face = (grid_coords[j] + grid_coords[j+1]) / 2
+            xx, zz = torch.meshgrid(grid_coords, grid_coords, indexing='ij')
+            c = torch.stack([xx, torch.full_like(xx, y_face), zz], dim=-1)  # [R, R, 3]
+            n = torch.zeros_like(c)
+            n[..., 1] = 1.0
+            w = diff_y[:, j, :]  # [R, R]
+            centers_all.append(c.view(-1, 3))
+            normals_all.append(n.view(-1, 3))
+            weights_all.append(w.view(-1))
+
+        # Z-axis boundaries
+        diff_z = (o_prob[b, :, :, 1:] - o_prob[b, :, :, :-1]).abs()  # [R, R, R-1]
+        for k in range(R - 1):
+            z_face = (grid_coords[k] + grid_coords[k+1]) / 2
+            xx, yy = torch.meshgrid(grid_coords, grid_coords, indexing='ij')
+            c = torch.stack([xx, yy, torch.full_like(xx, z_face)], dim=-1)  # [R, R, 3]
+            n = torch.zeros_like(c)
+            n[..., 2] = 1.0
+            w = diff_z[:, :, k]  # [R, R]
+            centers_all.append(c.view(-1, 3))
+            normals_all.append(n.view(-1, 3))
+            weights_all.append(w.view(-1))
+
+        # Concatenate and sample by weight
+        centers_b = torch.cat(centers_all, dim=0)  # [n_all, 3]
+        normals_b = torch.cat(normals_all, dim=0)  # [n_all, 3]
+        weights_b = torch.cat(weights_all, dim=0)  # [n_all]
+
+        # Top-k by sharpness
+        n_sample = min(centers_b.shape[0], n_faces_target)
+        _, idx = torch.topk(weights_b, n_sample, largest=True)
+        centers_b = centers_b[idx]  # [n_sample, 3]
+        normals_b = normals_b[idx]  # [n_sample, 3]
+        weights_b = weights_b[idx]  # [n_sample]
+
+        face_centers_batch.append(centers_b)
+        face_normals_batch.append(normals_b)
+        face_weights_batch.append(weights_b)
+
+    # Pad to max length and stack
+    max_len = max(c.shape[0] for c in face_centers_batch)
+    face_centers_padded, face_normals_padded, face_weights_padded = [], [], []
+    for c, n, w in zip(face_centers_batch, face_normals_batch, face_weights_batch):
+        pad_len = max_len - c.shape[0]
+        c = F.pad(c, (0, 0, 0, pad_len))
+        n = F.pad(n, (0, 0, 0, pad_len))
+        w = F.pad(w, (0, pad_len))
+        face_centers_padded.append(c)
+        face_normals_padded.append(n)
+        face_weights_padded.append(w)
+
+    face_centers = torch.stack(face_centers_padded, dim=0)  # [B, max_len, 3]
+    face_normals = torch.stack(face_normals_padded, dim=0)  # [B, max_len, 3]
+    face_weights = torch.stack(face_weights_padded, dim=0)  # [B, max_len]
+
+    # Query SDF at face centers with gradient
+    face_centers = face_centers.detach().clone().requires_grad_(True)
     sdf_decoder = model.module.sdf_decoder if hasattr(model, 'module') else model.sdf_decoder
-    n_pts = grid_pts.shape[1]
+
+    n_faces = face_centers.shape[1]
     sdf_chunks = []
-    for i in range(0, n_pts, block_size):
-        sdf_chunks.append(sdf_decoder(latent, grid_pts[:, i:i+block_size]))
-    sdf_vals = torch.cat(sdf_chunks, dim=1)  # [B, R³]
+    for i in range(0, n_faces, block_size):
+        sdf_chunks.append(sdf_decoder(latent, face_centers[:, i:i+block_size]))
+    sdf_at_faces = torch.cat(sdf_chunks, dim=1)  # [B, n_faces]
 
-    # Pseudo-occupancy from SDF: negative inside → high occupancy
-    o_pseudo = torch.sigmoid(-alpha * sdf_vals)  # [B, R³]
-    o_pseudo = o_pseudo.view(B, 1, resolution, resolution, resolution)
+    # Compute SDF gradient at face centers
+    grad = points_gradient(face_centers, sdf_at_faces)  # [B, n_faces, 3]
+    grad_unit = grad / (grad.norm(dim=-1, keepdim=True) + 1e-8)
 
-    # Resize occ grid if resolution differs
-    R_occ = occ_logits.shape[-1]
-    if R_occ != resolution:
-        occ_logits = F.interpolate(occ_logits, size=resolution, mode='trilinear',
-                                   align_corners=True)
+    # Consistency loss: SDF² + λ * normal alignment, weighted by sharpness
+    loss_sdf = (sdf_at_faces ** 2) * face_weights  # [B, n_faces]
+    loss_norm = (face_normals - grad_unit).pow(2).sum(dim=-1) * face_weights  # [B, n_faces]
 
-    # BCE between occ decoder's prediction and pseudo target
-    o_pred = torch.sigmoid(occ_logits)  # [B, 1, R, R, R]
-    loss = F.binary_cross_entropy(o_pred, o_pseudo.detach().clamp(1e-6, 1-1e-6))
+    loss = (loss_sdf.mean() + lambda_normal * loss_norm.mean())
 
-    # Also allow gradient to flow through SDF decoder via o_pseudo
-    loss_sdf = F.binary_cross_entropy(o_pred.detach(), o_pseudo.clamp(1e-6, 1-1e-6))
-    loss = loss + loss_sdf
-
-    return loss, o_pseudo.mean()
+    return loss, sdf_at_faces.detach().mean()
 
 
 def cross_decoder_consistency(model, latent, pc_pred, lambda_normal,
@@ -413,13 +494,14 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                     bidirectional=bidirectional_consistency,
                 )
 
-            # SDF-Occ consistency: align SDF and occupancy decoders
+            # SDF-Occ consistency: extract surface faces from occ grid, align with SDF
             sdf_occ_cons_loss = None
             if use_sdf_occ_cons and 'occ' in outputs:
                 occ_log = outputs['occ'] if loss_occ is not None else outputs['occ']
                 sdf_occ_cons_loss, sdf_occ_pseudo_mean = sdf_occ_consistency(
                     model, outputs['latent'], occ_log, alpha,
                     resolution=getattr(args.decoder, 'voxel_resolution', 64),
+                    lambda_normal=lambda_normal,
                 )
 
             # Assemble total loss from active decoders
