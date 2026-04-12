@@ -139,89 +139,50 @@ def sdf_occ_consistency(model, latent, occ_logits, alpha, resolution=64,
     # Parse occ probabilities
     o_prob = torch.sigmoid(occ_logits.squeeze(1))  # [B, R, R, R]
 
-    # Extract surface faces where occupancy changes. For efficiency, sample
-    # ~2k faces per batch with highest sharpness (boundary confidence).
+    # Extract surface faces where occupancy changes. Build all face centers/normals
+    # as tensors (no Python loops), then top-k sample the sharpest boundaries.
+    # Face geometry is batch-independent; only weights vary per batch item.
     grid_coords = torch.linspace(-1, 1, R, device=device)
-    face_centers_batch = []
-    face_normals_batch = []
-    face_weights_batch = []
-    n_faces_target = 2048  # Target face count per batch
+    mids = (grid_coords[:-1] + grid_coords[1:]) / 2  # [R-1] midpoints (same for all axes)
+    n_faces_target = 2048  # Target face count per batch item
 
-    for b in range(B):
-        centers_all = []
-        normals_all = []
-        weights_all = []
+    # X-axis boundaries: centers shape [R-1, R, R, 3]
+    x_c = torch.stack([
+        mids[:, None, None].expand(R-1, R, R),
+        grid_coords[None, :, None].expand(R-1, R, R),
+        grid_coords[None, None, :].expand(R-1, R, R),
+    ], dim=-1).reshape(-1, 3)                                          # [(R-1)*R*R, 3]
+    x_n = torch.zeros_like(x_c); x_n[:, 0] = 1.0
+    x_w = (o_prob[:, 1:, :, :] - o_prob[:, :-1, :, :]).abs().reshape(B, -1)  # [B, (R-1)*R*R]
 
-        # X-axis boundaries
-        diff_x = (o_prob[b, 1:, :, :] - o_prob[b, :-1, :, :]).abs()  # [R-1, R, R]
-        for i in range(R - 1):
-            x_face = (grid_coords[i] + grid_coords[i+1]) / 2
-            yy, zz = torch.meshgrid(grid_coords, grid_coords, indexing='ij')
-            c = torch.stack([torch.full_like(yy, x_face), yy, zz], dim=-1)  # [R, R, 3]
-            n = torch.zeros_like(c)
-            n[..., 0] = 1.0
-            w = diff_x[i]  # [R, R]
-            centers_all.append(c.view(-1, 3))
-            normals_all.append(n.view(-1, 3))
-            weights_all.append(w.reshape(-1))
+    # Y-axis boundaries: centers shape [R, R-1, R, 3]
+    y_c = torch.stack([
+        grid_coords[:, None, None].expand(R, R-1, R),
+        mids[None, :, None].expand(R, R-1, R),
+        grid_coords[None, None, :].expand(R, R-1, R),
+    ], dim=-1).reshape(-1, 3)                                          # [R*(R-1)*R, 3]
+    y_n = torch.zeros_like(y_c); y_n[:, 1] = 1.0
+    y_w = (o_prob[:, :, 1:, :] - o_prob[:, :, :-1, :]).abs().reshape(B, -1)  # [B, R*(R-1)*R]
 
-        # Y-axis boundaries
-        diff_y = (o_prob[b, :, 1:, :] - o_prob[b, :, :-1, :]).abs()  # [R, R-1, R]
-        for j in range(R - 1):
-            y_face = (grid_coords[j] + grid_coords[j+1]) / 2
-            xx, zz = torch.meshgrid(grid_coords, grid_coords, indexing='ij')
-            c = torch.stack([xx, torch.full_like(xx, y_face), zz], dim=-1)  # [R, R, 3]
-            n = torch.zeros_like(c)
-            n[..., 1] = 1.0
-            w = diff_y[:, j, :]  # [R, R]
-            centers_all.append(c.view(-1, 3))
-            normals_all.append(n.view(-1, 3))
-            weights_all.append(w.reshape(-1))
+    # Z-axis boundaries: centers shape [R, R, R-1, 3]
+    z_c = torch.stack([
+        grid_coords[:, None, None].expand(R, R, R-1),
+        grid_coords[None, :, None].expand(R, R, R-1),
+        mids[None, None, :].expand(R, R, R-1),
+    ], dim=-1).reshape(-1, 3)                                          # [R*R*(R-1), 3]
+    z_n = torch.zeros_like(z_c); z_n[:, 2] = 1.0
+    z_w = (o_prob[:, :, :, 1:] - o_prob[:, :, :, :-1]).abs().reshape(B, -1)  # [B, R*R*(R-1)]
 
-        # Z-axis boundaries
-        diff_z = (o_prob[b, :, :, 1:] - o_prob[b, :, :, :-1]).abs()  # [R, R, R-1]
-        for k in range(R - 1):
-            z_face = (grid_coords[k] + grid_coords[k+1]) / 2
-            xx, yy = torch.meshgrid(grid_coords, grid_coords, indexing='ij')
-            c = torch.stack([xx, yy, torch.full_like(xx, z_face)], dim=-1)  # [R, R, 3]
-            n = torch.zeros_like(c)
-            n[..., 2] = 1.0
-            w = diff_z[:, :, k]  # [R, R]
-            centers_all.append(c.view(-1, 3))
-            normals_all.append(n.view(-1, 3))
-            weights_all.append(w.reshape(-1))
+    all_centers = torch.cat([x_c, y_c, z_c], dim=0)         # [N_all, 3]
+    all_normals = torch.cat([x_n, y_n, z_n], dim=0)         # [N_all, 3]
+    all_weights = torch.cat([x_w, y_w, z_w], dim=1)         # [B, N_all]
 
-        # Concatenate and sample by weight
-        centers_b = torch.cat(centers_all, dim=0)  # [n_all, 3]
-        normals_b = torch.cat(normals_all, dim=0)  # [n_all, 3]
-        weights_b = torch.cat(weights_all, dim=0)  # [n_all]
-
-        # Top-k by sharpness
-        n_sample = min(centers_b.shape[0], n_faces_target)
-        _, idx = torch.topk(weights_b, n_sample, largest=True)
-        centers_b = centers_b[idx]  # [n_sample, 3]
-        normals_b = normals_b[idx]  # [n_sample, 3]
-        weights_b = weights_b[idx]  # [n_sample]
-
-        face_centers_batch.append(centers_b)
-        face_normals_batch.append(normals_b)
-        face_weights_batch.append(weights_b)
-
-    # Pad to max length and stack
-    max_len = max(c.shape[0] for c in face_centers_batch)
-    face_centers_padded, face_normals_padded, face_weights_padded = [], [], []
-    for c, n, w in zip(face_centers_batch, face_normals_batch, face_weights_batch):
-        pad_len = max_len - c.shape[0]
-        c = F.pad(c, (0, 0, 0, pad_len))
-        n = F.pad(n, (0, 0, 0, pad_len))
-        w = F.pad(w, (0, pad_len))
-        face_centers_padded.append(c)
-        face_normals_padded.append(n)
-        face_weights_padded.append(w)
-
-    face_centers = torch.stack(face_centers_padded, dim=0)  # [B, max_len, 3]
-    face_normals = torch.stack(face_normals_padded, dim=0)  # [B, max_len, 3]
-    face_weights = torch.stack(face_weights_padded, dim=0)  # [B, max_len]
+    # Top-k by sharpness, batched
+    n_sample = min(all_centers.shape[0], n_faces_target)
+    _, idx = torch.topk(all_weights, n_sample, dim=1)        # [B, n_sample]
+    face_centers = all_centers[idx]                          # [B, n_sample, 3]
+    face_normals = all_normals[idx]                          # [B, n_sample, 3]
+    face_weights = all_weights.gather(1, idx)                # [B, n_sample]
 
     # Query SDF at face centers with gradient
     face_centers = face_centers.detach().clone().requires_grad_(True)
