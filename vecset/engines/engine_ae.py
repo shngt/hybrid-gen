@@ -163,7 +163,7 @@ def sdf_occ_consistency(model, latent, occ_logits, alpha, resolution=64,
             w = diff_x[i]  # [R, R]
             centers_all.append(c.view(-1, 3))
             normals_all.append(n.view(-1, 3))
-            weights_all.append(w.view(-1))
+            weights_all.append(w.reshape(-1))
 
         # Y-axis boundaries
         diff_y = (o_prob[b, :, 1:, :] - o_prob[b, :, :-1, :]).abs()  # [R, R-1, R]
@@ -176,7 +176,7 @@ def sdf_occ_consistency(model, latent, occ_logits, alpha, resolution=64,
             w = diff_y[:, j, :]  # [R, R]
             centers_all.append(c.view(-1, 3))
             normals_all.append(n.view(-1, 3))
-            weights_all.append(w.view(-1))
+            weights_all.append(w.reshape(-1))
 
         # Z-axis boundaries
         diff_z = (o_prob[b, :, :, 1:] - o_prob[b, :, :, :-1]).abs()  # [R, R, R-1]
@@ -189,7 +189,7 @@ def sdf_occ_consistency(model, latent, occ_logits, alpha, resolution=64,
             w = diff_z[:, :, k]  # [R, R]
             centers_all.append(c.view(-1, 3))
             normals_all.append(n.view(-1, 3))
-            weights_all.append(w.view(-1))
+            weights_all.append(w.reshape(-1))
 
         # Concatenate and sample by weight
         centers_b = torch.cat(centers_all, dim=0)  # [n_all, 3]
