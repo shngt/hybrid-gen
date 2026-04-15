@@ -57,11 +57,19 @@ decoder:
   occ_decoder_type: none     # none | film | dcgan | legacy — selects occupancy decoder variant
   lambda_occ: 1.0            # weight on occupancy BCE loss
   # SDF-Occ consistency loss (requires both sdf and occ in active)
+  sdf_occ_consistency_type: chamfer      # chamfer (surface-face Chamfer+normal) | margin (hinge on sign)
   sdf_occ_consistency_start_epoch: 1001  # epoch at which SDF-occ consistency activates
+  sdf_occ_consistency_end_epoch: 99999   # epoch at which SDF-occ consistency deactivates (exclusive)
   sdf_occ_consistency_weight: 1.0       # weight on SDF-occ consistency loss
+  # chamfer-type only
   alpha_start: 5.0                      # sigmoid temperature at activation epoch
   alpha_end: 50.0                       # sigmoid temperature after annealing
   alpha_anneal_epochs: 500              # epochs to anneal alpha (from start_epoch)
+  # margin-type only
+  sdf_occ_margin: null                   # hinge margin; null → auto = 2/voxel_resolution (cell width)
+  sdf_occ_margin_n_samples: 4096         # voxels sampled per batch item (boundary-biased)
+  sdf_occ_margin_sharpness: 20.0         # tanh scale for soft sign target (bidirectional gradient)
+  sdf_occ_margin_detach_sdf: false       # if true, stop gradient on SDF pred → only occ decoder is trained by margin loss
 
 # ── Data ──────────────────────────────────────────────────────────────────────
 data:

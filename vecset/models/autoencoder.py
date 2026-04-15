@@ -341,23 +341,37 @@ class VecSetAutoEncoder(nn.Module):
         
         return self.to_outputs(latents)
 
-    def forward(self, pc, queries, block_size=100000):
+    def forward(self, pc, queries=None, block_size=100000, active=None):
+        """
+        active: iterable of decoder names to run. None runs all available.
+                Supported keys: 'sdf', 'pc'. Inactive decoders are skipped.
+        """
+        if active is None:
+            active = {'sdf', 'pc'}
+        else:
+            active = set(active)
+
         bottleneck = self.encode(pc)
         x = self.learn(bottleneck['x'])
+        result = {**bottleneck}
 
-        if queries.shape[1] > block_size:
-            N = block_size
-            os = []
-            for block_idx in range(math.ceil(queries.shape[1] / N)):
-                o = self.decode(x, queries[:, block_idx*N:(block_idx+1)*N, :]).squeeze(-1)
-                os.append(o)
-            o = torch.cat(os, dim=1)
-        else:
-            o = self.decode(x, queries).squeeze(-1)
+        if 'sdf' in active:
+            if queries is None:
+                raise ValueError("queries must be provided when 'sdf' is active")
+            if queries.shape[1] > block_size:
+                N = block_size
+                os = []
+                for block_idx in range(math.ceil(queries.shape[1] / N)):
+                    o = self.decode(x, queries[:, block_idx*N:(block_idx+1)*N, :]).squeeze(-1)
+                    os.append(o)
+                result['o'] = torch.cat(os, dim=1)
+            else:
+                result['o'] = self.decode(x, queries).squeeze(-1)
 
-        pc_pred = self.pc_decoder(x)   # [B, num_pc_points, 3]
+        if 'pc' in active:
+            result['pc'] = self.pc_decoder(x)
 
-        return {'o': o, 'pc': pc_pred, **bottleneck}
+        return result
 
 def create_autoencoder(depth=24, dim=512, M=512, N=2048, query_type='point',
                        bottleneck=None, bottleneck_args={}, num_pc_points=8192,

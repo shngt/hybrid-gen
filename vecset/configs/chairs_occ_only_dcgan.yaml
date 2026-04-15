@@ -1,0 +1,38 @@
+model:
+  arch: pointnet_deepsdf
+  use_normals: true
+  point_cloud_size: 8192
+  latent_dim: 256
+  enc_dims: [64, 128, 1024]
+  enc_fc_dim: 512
+  sdf_hidden_dim: 512
+  n_sdf_layers: 8
+  sdf_dropout: 0.2
+  sdf_skip_layer: 4
+  pc_hidden_dim: 256
+
+decoder:
+  # Occ-only baseline: encoder + DCGAN occ decoder. SDF / PC heads exist in the
+  # model but receive no gradient (excluded from `active`), so this isolates the
+  # occ decoder's best-achievable quality for comparison against joint runs.
+  active: [occ]
+  voxel_resolution: 64
+  voxel_base_channels: 64
+  occ_decoder_type: dcgan
+  lambda_occ: 1.0
+
+train:
+  epochs: 1000
+  batch_size: 32
+  accum_iter: 2
+
+optimizer:
+  blr: 5.0e-4
+  weight_decay: 1.0e-4
+
+data:
+  folder: /mnt/LIVELAB_NAS/shashank/3d_joint_rep/data/shapenet_npz
+  augment: false
+
+output_dir: output/ae/chairs_occ_only_dcgan
+log_dir: output/ae/chairs_occ_only_dcgan

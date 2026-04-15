@@ -44,7 +44,7 @@ def main(cfg):
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
 
-    augment = getattr(cfg.data, 'augment', True)
+    augment = getattr(cfg.data, 'augment', False)
     occ_res = getattr(cfg.decoder, 'voxel_resolution', 0)
     dataset_train = ShapeNet(
         split='train',
@@ -114,8 +114,8 @@ def main(cfg):
         voxel_base_channels=getattr(cfg.decoder, 'voxel_base_channels', 256),
     )
     # pc_decoder_layers only used by VecSet cross-attn PC decoder
-    if 'xattn_pc' in cfg.model.arch:
-        model_kwargs['pc_decoder_layers'] = getattr(cfg.decoder, 'pc_decoder_layers', 4)
+    # if 'xattn_pc' in cfg.model.arch:
+    #     model_kwargs['pc_decoder_layers'] = getattr(cfg.decoder, 'pc_decoder_layers', 4)
     model = model_registry.__dict__[cfg.model.arch](**model_kwargs)
     model.to(device)
 

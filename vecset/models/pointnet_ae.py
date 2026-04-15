@@ -363,24 +363,39 @@ class PointNetAutoEncoder(nn.Module):
         # Backward compat: expose as voxel_decoder for eval scripts
         self.voxel_decoder = self.occ_decoder
 
-    def forward(self, pc: torch.Tensor, queries: torch.Tensor,
-                block_size: int = 100000) -> dict:
-        latent = self.encoder(pc)
-
-        if queries.shape[1] > block_size:
-            chunks = []
-            for i in range(math.ceil(queries.shape[1] / block_size)):
-                q_chunk = queries[:, i*block_size:(i+1)*block_size]
-                chunks.append(self.sdf_decoder(latent, q_chunk))
-            o = torch.cat(chunks, dim=1)
+    def forward(self, pc: torch.Tensor, queries: torch.Tensor = None,
+                block_size: int = 100000, active=None) -> dict:
+        """
+        active: iterable of decoder names to run. None runs all available.
+                Supported keys: 'sdf', 'pc', 'occ'. Inactive decoders are
+                skipped entirely (no forward, no activations).
+        """
+        if active is None:
+            active = {'sdf', 'pc', 'occ'}
         else:
-            o = self.sdf_decoder(latent, queries)
+            active = set(active)
 
-        pc_pred = self.pc_decoder(latent)
+        latent = self.encoder(pc)
+        result = {'latent': latent}
 
-        result = {'o': o, 'pc': pc_pred, 'latent': latent}
-        if self.occ_decoder is not None:
+        if 'sdf' in active:
+            if queries is None:
+                raise ValueError("queries must be provided when 'sdf' is active")
+            if queries.shape[1] > block_size:
+                chunks = []
+                for i in range(math.ceil(queries.shape[1] / block_size)):
+                    q_chunk = queries[:, i*block_size:(i+1)*block_size]
+                    chunks.append(self.sdf_decoder(latent, q_chunk))
+                result['o'] = torch.cat(chunks, dim=1)
+            else:
+                result['o'] = self.sdf_decoder(latent, queries)
+
+        if 'pc' in active:
+            result['pc'] = self.pc_decoder(latent)
+
+        if 'occ' in active and self.occ_decoder is not None:
             result['occ'] = self.occ_decoder(latent)
+
         return result
 
 
