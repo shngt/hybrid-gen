@@ -46,6 +46,7 @@ def main(cfg):
 
     augment = getattr(cfg.data, 'augment', False)
     occ_res = getattr(cfg.decoder, 'voxel_resolution', 0)
+    categories = getattr(cfg.data, 'categories', None)
     dataset_train = ShapeNet(
         split='train',
         sdf_sampling=True, sdf_size=cfg.decoder.sdf_size,
@@ -55,6 +56,7 @@ def main(cfg):
         csv_path=cfg.data.train_csv,
         augment=augment,
         occ_resolution=occ_res,
+        categories=categories,
     )
     dataset_val = ShapeNet(
         split='val',
@@ -65,6 +67,7 @@ def main(cfg):
         csv_path=cfg.data.val_csv,
         augment=False,   # never augment val
         occ_resolution=occ_res,
+        categories=categories,
     )
     print(f"Train: {len(dataset_train)}  Val: {len(dataset_val)}")
 

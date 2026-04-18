@@ -348,18 +348,9 @@ class PointNetAutoEncoder(nn.Module):
         )
 
         # Occupancy decoder selection
-        if occ_decoder_type == 'film':
-            self.occ_decoder = OccGridDecoderFiLM(
-                latent_dim=latent_dim, base_channels=voxel_base_channels)
-        elif occ_decoder_type == 'dcgan':
-            self.occ_decoder = OccGridDecoderDCGAN(
-                latent_dim=latent_dim, base_channels=voxel_base_channels)
-        elif voxel_resolution > 0 and occ_decoder_type in ('none', 'legacy'):
-            self.occ_decoder = OccupancyDecoder3D(
-                latent_dim=latent_dim, resolution=voxel_resolution,
-                base_channels=voxel_base_channels)
-        else:
-            self.occ_decoder = None
+        self.occ_decoder = OccGridDecoderDCGAN(
+            latent_dim=latent_dim, base_channels=voxel_base_channels
+        )
         # Backward compat: expose as voxel_decoder for eval scripts
         self.voxel_decoder = self.occ_decoder
 

@@ -81,6 +81,7 @@ def main():
         gt_pc_size=cfg.decoder.gt_pc_size,
         dataset_folder=cfg.data.folder,
         augment=False,
+        categories=getattr(cfg.data, 'categories', None),
     )
     dataset_train = ShapeNet(split='train', csv_path=cfg.data.train_csv, **ds_kwargs)
     dataset_val = ShapeNet(split='val', csv_path=cfg.data.val_csv, **ds_kwargs)

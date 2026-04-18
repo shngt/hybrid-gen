@@ -1,0 +1,65 @@
+model:
+  arch: pointnet_deepsdf
+  use_normals: true
+  point_cloud_size: 8192
+  latent_dim: 256
+  enc_dims: [64, 128, 1024]
+  enc_fc_dim: 512
+  sdf_hidden_dim: 512
+  n_sdf_layers: 8
+  sdf_dropout: 0.2
+  sdf_skip_layer: 4
+  pc_hidden_dim: 256
+
+decoder:
+  active: [sdf, pc, occ]
+  use_eikonal: false
+  sdf_clamp: 0.1
+  use_consistency: true
+  consistency_start_epoch: 500
+  consistency_ramp_epochs: 0
+  lambda_consistency: 1.0
+  lambda_normal: 0.1
+  bidirectional_consistency: true
+  lambda_pc: 1.0
+  lambda_normal_pc: 0.1
+  num_pc_points: 8192
+  gt_pc_size: 8192
+  voxel_resolution: 64
+  voxel_base_channels: 64
+  occ_decoder_type: dcgan
+  lambda_occ: 1.0
+  # SDF-Occ dead-zone consistency (Qixing's suggestion): near the surface the
+  # voxel grid cannot resolve the exact position, so SDF and occ are allowed
+  # to disagree within one voxel cell. Only voxels with |sdf_pred| > cell_width
+  # contribute a sign-hinge penalty; the rest are masked out. Kills the
+  # spurious near-surface gradients that overlapping chamfer/margin produced.
+  sdf_occ_consistency_type: deadzone
+  sdf_occ_consistency_start_epoch: 500
+  sdf_occ_consistency_weight: 1.0
+  sdf_occ_deadzone_n_samples: 4096
+  sdf_occ_deadzone_sharpness: 20.0
+  sdf_occ_deadzone_cell_mult: 1.0    # dead zone = 1 * (2/R) ≈ 0.0313 at R=64
+  sdf_occ_deadzone_margin_mult: 2.0  # hinge pushes |sdf_pred| past 2 * cell_width
+                                     # → non-trivial signal even once signs agree
+
+train:
+  epochs: 1000
+  batch_size: 32
+  accum_iter: 2
+
+optimizer:
+  blr: 5.0e-4
+  weight_decay: 1.0e-4
+
+data:
+  folder: /mnt/LIVELAB_NAS/shashank/3d_joint_rep/data/shapenet_npz
+  augment: false
+
+output_dir: output/ae/chairs_both_dcgan_cons500_occdeadzone500_wt1.0
+log_dir: output/ae/chairs_both_dcgan_cons500_occdeadzone500_wt1.0
+
+# Warm-start from chairs_both_dcgan_cons500 — identical config through epoch 500
+# (cross-cons activates at 500 and SDF-Occ cons is off until 500). Resuming
+# sets start_epoch=501, so the dead-zone loss effectively kicks in at epoch 501.
+resume: output/ae/chairs_both_dcgan_cons500/checkpoint-500.pth

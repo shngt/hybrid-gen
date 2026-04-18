@@ -67,6 +67,7 @@ def main():
         gt_pc_size=cli.n_points,
         dataset_folder=cfg.data.folder,
         augment=False,
+        categories=getattr(cfg.data, 'categories', None),
     )
     loader = torch.utils.data.DataLoader(
         dataset, batch_size=1, shuffle=False,

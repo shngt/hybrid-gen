@@ -72,6 +72,7 @@ def main():
         dataset_folder=cfg.data.folder,
         augment=False,
         occ_resolution=cli.resolution,
+        categories=getattr(cfg.data, 'categories', None),
     )
     loader = torch.utils.data.DataLoader(
         dataset, batch_size=1, shuffle=False,

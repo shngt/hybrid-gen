@@ -79,6 +79,7 @@ data:
   num_workers: 8
   pin_mem: false
   augment: false   # random rotation + axis-flip; disabled by default (breaks occupancy grids, PointNet/DeepSDF are canonical-frame)
+  categories: null # synset-ID filter: null = all; string or list like "03001627" / ["03001627","02958343"]
 
 # ── Rectified Flow (used by train_flow.py) ───────────────────────────────────
 flow:

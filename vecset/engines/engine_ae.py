@@ -268,6 +268,96 @@ def sdf_occ_margin_consistency(model, latent, occ_logits, margin,
     return loss, sdf_pred.detach().abs().mean()
 
 
+def sdf_occ_deadzone_consistency(model, latent, occ_logits, cell_width=None,
+                                  n_samples=4096, sharpness=20.0,
+                                  cell_mult=1.0, margin_mult=None,
+                                  block_size=8192, detach_sdf=False):
+    """SDF-Occ margin hinge with a resolution-aware dead zone (Qixing Huang).
+
+    Near the surface, the voxel grid cannot resolve exact geometry, so SDF
+    and occ are allowed to disagree within one cell. The dead-zone mask kills
+    the loss at voxels where |sdf_pred| <= cell_mult * cell_width. Outside
+    that band, a margin hinge enforces both correct sign AND |sdf_pred|
+    beyond `margin_mult * cell_width` — so the loss stays non-trivial even
+    when signs already agree, giving the optimizer something to push on.
+
+    Loss formulation
+    ----------------
+        target = tanh(sharpness * (0.5 - occ_prob))       # soft sign ∈ (-1, +1)
+        mask   = (|sdf_pred| > cell_mult * cell_width)    # detached dead-zone gate
+        loss   = mean(relu(margin - target * sdf_pred) * mask)
+
+    With margin_mult == cell_mult, the hinge is zero for any correct-sign
+    voxel outside the dead zone, so the loss only fires on actual sign
+    disagreements (pure sign-hinge behaviour — and can collapse to 0 on a
+    warm-started model). With margin_mult > cell_mult, the hinge also pushes
+    same-sign voxels to grow |sdf_pred| past `margin_mult * cell_width`,
+    yielding continuous gradient signal post-warm-start.
+
+    Compared to `sdf_occ_margin_consistency`:
+    - Uniform (not boundary-biased) sampling; near-boundary voxels are
+      handled by the dead-zone mask instead.
+    - Dead zone gates the loss itself (address root cause) rather than
+      relying on margin-on-product to dominate the noise.
+
+    Args:
+        latent:       [B, latent_dim]
+        occ_logits:   [B, 1, R, R, R]
+        cell_width:   cell width in world units; None → 2/R (one voxel)
+        n_samples:    voxel centres sampled per batch item
+        sharpness:    tanh scale for soft sign target (≈20 is near-hard)
+        cell_mult:    dead-zone radius = cell_mult * cell_width
+        margin_mult:  hinge margin = margin_mult * cell_width; None → cell_mult
+                      (pure sign-hinge, loss=0 once signs agree)
+        detach_sdf:   stop gradient through sdf_pred (note: encoder gradient
+                      still flows via occ path; see CLAUDE.md design notes)
+    Returns:
+        loss:      scalar
+        abs_mean:  mean |sdf_pred| at sampled voxels (for monitoring)
+    """
+    B = latent.shape[0]
+    device = latent.device
+    R = occ_logits.shape[-1]
+
+    if cell_width is None:
+        cell_width = 2.0 / R          # one voxel width in [-1, 1]³
+    dead_zone = cell_mult * cell_width
+    if margin_mult is None:
+        margin_mult = cell_mult        # pure sign-hinge (back-compat)
+    margin = margin_mult * cell_width
+
+    # Voxel-centre coordinates, shared across batch
+    coords = torch.linspace(-1 + 1.0 / R, 1 - 1.0 / R, R, device=device)
+    xx, yy, zz = torch.meshgrid(coords, coords, coords, indexing='ij')
+    voxel_centers = torch.stack([xx, yy, zz], dim=-1).reshape(-1, 3)   # [R³, 3]
+
+    occ_prob = torch.sigmoid(occ_logits.squeeze(1)).reshape(B, -1)      # [B, R³]
+
+    # Uniform sampling — no boundary bias. Near-boundary voxels are handled
+    # by the dead zone; over-sampling them here would add noise, not signal.
+    idx = torch.randint(0, R ** 3, (B, n_samples), device=device)       # [B, n]
+
+    sampled_pts = voxel_centers[idx]                                     # [B, n, 3]
+    sampled_occ = torch.gather(occ_prob, 1, idx)                         # [B, n] — carries grad
+    target = torch.tanh(sharpness * (0.5 - sampled_occ))                 # [B, n]
+
+    sdf_decoder = model.module.sdf_decoder if hasattr(model, 'module') else model.sdf_decoder
+    sdf_chunks = []
+    for i in range(0, n_samples, block_size):
+        sdf_chunks.append(sdf_decoder(latent, sampled_pts[:, i:i + block_size]))
+    sdf_pred = torch.cat(sdf_chunks, dim=1)                              # [B, n]
+    if detach_sdf:
+        sdf_pred = sdf_pred.detach()
+
+    # Dead zone: zero gradient where the surface plausibly passes through the voxel.
+    # Detached so the mask itself doesn't generate a gradient.
+    mask = (sdf_pred.abs() > dead_zone).float().detach()                 # [B, n]
+
+    # Margin hinge on signed product, gated by dead zone
+    loss = (F.relu(margin - target * sdf_pred) * mask).mean()
+    return loss, sdf_pred.detach().abs().mean()
+
+
 def cross_decoder_consistency(model, latent, pc_pred, lambda_normal,
                               n_subsample=1024, bidirectional=False):
     """Cross-decoder consistency: align PC decoder normals with SDF gradients.
@@ -434,6 +524,12 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     sdf_occ_margin_n_samples = getattr(args.decoder, 'sdf_occ_margin_n_samples', 4096)
     sdf_occ_margin_sharpness = getattr(args.decoder, 'sdf_occ_margin_sharpness', 20.0)
     sdf_occ_margin_detach_sdf = getattr(args.decoder, 'sdf_occ_margin_detach_sdf', False)
+    # Deadzone-type specific
+    sdf_occ_deadzone_n_samples  = getattr(args.decoder, 'sdf_occ_deadzone_n_samples', 4096)
+    sdf_occ_deadzone_sharpness  = getattr(args.decoder, 'sdf_occ_deadzone_sharpness', 20.0)
+    sdf_occ_deadzone_cell_mult  = getattr(args.decoder, 'sdf_occ_deadzone_cell_mult', 1.0)
+    sdf_occ_deadzone_margin_mult = getattr(args.decoder, 'sdf_occ_deadzone_margin_mult', None)
+    sdf_occ_deadzone_detach_sdf = getattr(args.decoder, 'sdf_occ_deadzone_detach_sdf', False)
     use_sdf_occ_cons = (use_occ and 'sdf' in active and 'occ' in active
                         and sdf_occ_cons_start <= epoch < sdf_occ_cons_end)
     alpha = None
@@ -539,6 +635,15 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                         n_samples=sdf_occ_margin_n_samples,
                         sharpness=sdf_occ_margin_sharpness,
                         detach_sdf=sdf_occ_margin_detach_sdf,
+                    )
+                elif sdf_occ_cons_type == 'deadzone':
+                    sdf_occ_cons_loss, sdf_occ_pseudo_mean = sdf_occ_deadzone_consistency(
+                        model, outputs['latent'], occ_log,
+                        n_samples=sdf_occ_deadzone_n_samples,
+                        sharpness=sdf_occ_deadzone_sharpness,
+                        cell_mult=sdf_occ_deadzone_cell_mult,
+                        margin_mult=sdf_occ_deadzone_margin_mult,
+                        detach_sdf=sdf_occ_deadzone_detach_sdf,
                     )
                 else:  # 'chamfer' (default)
                     sdf_occ_cons_loss, sdf_occ_pseudo_mean = sdf_occ_consistency(

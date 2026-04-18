@@ -179,6 +179,7 @@ def main():
         gt_pc_size=args.n_points,
         dataset_folder=data_folder,
         augment=False,
+        categories=getattr(ae_cfg.data, 'categories', None),
     )
     print(f"Loading {len(dataset)} GT val shapes...")
 
