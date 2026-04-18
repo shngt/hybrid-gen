@@ -1,0 +1,23 @@
+train:
+  epochs: 1000
+  warmup_epochs: 50
+  batch_size: 256
+  clip_grad: 1.0
+  seed: 0
+
+flow:
+  latent_dir: output/latents/pointnet_pc_occ_surfel
+  hidden_dim: 1024
+  n_layers: 6
+  time_dim: 256
+  dropout: 0.1
+  lr: 1.0e-3
+  min_lr: 1.0e-6
+  weight_decay: 1.0e-4
+  whiten: none
+  logit_normal: true
+  save_every: 100
+  sample_steps: 100
+
+output_dir: output/flow/pointnet_pc_occ_surfel
+log_dir: output/flow/pointnet_pc_occ_surfel
