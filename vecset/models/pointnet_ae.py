@@ -298,6 +298,42 @@ class OccGridDecoderDCGAN(nn.Module):
         return torch.sigmoid(self.forward(latent))
 
 
+class OccGridDecoderDCGAN_GN(nn.Module):
+    """Same as OccGridDecoderDCGAN but with GroupNorm instead of BatchNorm.
+
+    Avoids batch-statistics interference when joint training changes the
+    latent distribution seen by the occ decoder (H3 diagnostic variant).
+    Uses groups=min(C2, 8) — safe for the default C2=32.
+    """
+    def __init__(self, latent_dim: int = 256, base_channels: int = 64):
+        super().__init__()
+        C = base_channels
+        self.base_channels = C
+        self.fc = nn.Linear(latent_dim, C * 4 * 4 * 4)
+
+        C2 = C // 2
+        ch = [C, C2, C2, C2, C2]
+        blocks = []
+        for i in range(4):
+            n_groups = min(ch[i + 1], 8)
+            blocks.append(nn.Sequential(
+                nn.ConvTranspose3d(ch[i], ch[i + 1], kernel_size=4, stride=2, padding=1),
+                nn.GroupNorm(n_groups, ch[i + 1]),
+                nn.ReLU(inplace=True),
+            ))
+        self.blocks = nn.Sequential(*blocks)
+        self.to_occ = nn.Conv3d(ch[-1], 1, kernel_size=1)
+
+    def forward(self, latent: torch.Tensor) -> torch.Tensor:
+        B = latent.shape[0]
+        x = self.fc(latent).view(B, self.base_channels, 4, 4, 4)
+        x = self.blocks(x)
+        return self.to_occ(x)
+
+    def predict(self, latent: torch.Tensor) -> torch.Tensor:
+        return torch.sigmoid(self.forward(latent))
+
+
 # ── Full Autoencoder ──────────────────────────────────────────────────────────
 
 class PointNetAutoEncoder(nn.Module):
@@ -348,9 +384,13 @@ class PointNetAutoEncoder(nn.Module):
         )
 
         # Occupancy decoder selection
-        self.occ_decoder = OccGridDecoderDCGAN(
-            latent_dim=latent_dim, base_channels=voxel_base_channels
-        )
+        if occ_decoder_type == 'dcgan_gn':
+            self.occ_decoder = OccGridDecoderDCGAN_GN(
+                latent_dim=latent_dim, base_channels=voxel_base_channels)
+        else:
+            self.occ_decoder = OccGridDecoderDCGAN(
+                latent_dim=latent_dim, base_channels=voxel_base_channels
+            )
         # Backward compat: expose as voxel_decoder for eval scripts
         self.voxel_decoder = self.occ_decoder
 

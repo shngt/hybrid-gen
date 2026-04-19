@@ -143,6 +143,33 @@ def main(cfg):
     misc.load_model(args=cfg, model_without_ddp=model_without_ddp,
                     optimizer=optimizer, loss_scaler=loss_scaler)
 
+    # Optionally freeze the encoder after loading (for freeze-encoder probes).
+    # train.freeze_encoder: true  → encoder weights fixed, only decoders train.
+    # train.freeze_encoder_ckpt: path → load only encoder weights from this ckpt
+    #   (use when the resume ckpt is a single-decoder model and you want to graft
+    #   fresh decoders on top of a pretrained encoder without resuming training state).
+    freeze_enc = getattr(cfg.train, 'freeze_encoder', False)
+    freeze_enc_ckpt = getattr(cfg.train, 'freeze_encoder_ckpt', None)
+    if freeze_enc_ckpt:
+        enc_state = torch.load(freeze_enc_ckpt, map_location='cpu', weights_only=False)
+        enc_sd = enc_state.get('model', enc_state)
+        enc_only = {k.replace('module.', ''): v for k, v in enc_sd.items()
+                    if k.replace('module.', '').startswith('encoder.')}
+        missing, unexpected = model_without_ddp.load_state_dict(enc_only, strict=False)
+        print(f'Loaded encoder-only weights from {freeze_enc_ckpt}: '
+              f'{len(enc_only)} keys, missing={len(missing)}, unexpected={len(unexpected)}')
+    if freeze_enc:
+        for p in model_without_ddp.encoder.parameters():
+            p.requires_grad_(False)
+        n_frozen = sum(p.numel() for p in model_without_ddp.encoder.parameters())
+        n_trainable = sum(p.numel() for p in model_without_ddp.parameters() if p.requires_grad)
+        print(f'Encoder FROZEN ({n_frozen/1e6:.2f}M params). '
+              f'Trainable: {n_trainable/1e6:.2f}M params.')
+        # Rebuild optimizer over trainable params only
+        optimizer = torch.optim.AdamW(
+            [p for p in model_without_ddp.parameters() if p.requires_grad],
+            lr=cfg.lr, weight_decay=cfg.optimizer.weight_decay)
+
     if global_rank == 0:
         save_config(cfg, cfg.output_dir)
 
