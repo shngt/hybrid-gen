@@ -298,6 +298,24 @@ class OccGridDecoderDCGAN(nn.Module):
         return torch.sigmoid(self.forward(latent))
 
 
+class DecoderProjection(nn.Module):
+    """Decoder-specific 2-layer residual MLP: out = z + fc2(ReLU(fc1(z))).
+
+    Initialized near-identity: fc2 weights and bias are zeroed so the module
+    passes z through unchanged at the start of training.  Each decoder gets
+    its own instance so it can develop a private "view" of the shared latent.
+    """
+    def __init__(self, dim: int):
+        super().__init__()
+        self.fc1 = nn.Linear(dim, dim)
+        self.fc2 = nn.Linear(dim, dim)
+        nn.init.zeros_(self.fc2.weight)
+        nn.init.zeros_(self.fc2.bias)
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        return z + self.fc2(F.relu(self.fc1(z)))
+
+
 class OccGridDecoderDCGAN_GN(nn.Module):
     """Same as OccGridDecoderDCGAN but with GroupNorm instead of BatchNorm.
 
@@ -363,11 +381,14 @@ class PointNetAutoEncoder(nn.Module):
         voxel_resolution: int = 0,
         voxel_base_channels: int = 256,
         occ_decoder_type: str = 'none',
+        # Decoder-specific latent projections (Intervention A)
+        use_dec_projections: bool = False,
     ):
         super().__init__()
         in_channels  = 6 if use_normals else 3
         out_channels = 6 if use_normals else 3
         self.use_normals = use_normals
+        self.use_dec_projections = use_dec_projections
 
         self.encoder = PointNetEncoder(
             latent_dim=latent_dim, in_channels=in_channels,
@@ -394,6 +415,14 @@ class PointNetAutoEncoder(nn.Module):
         # Backward compat: expose as voxel_decoder for eval scripts
         self.voxel_decoder = self.occ_decoder
 
+        # Per-decoder latent projections (optional, near-identity init)
+        if use_dec_projections:
+            self.proj_sdf = DecoderProjection(latent_dim)
+            self.proj_pc  = DecoderProjection(latent_dim)
+            self.proj_occ = DecoderProjection(latent_dim)
+        else:
+            self.proj_sdf = self.proj_pc = self.proj_occ = None
+
     def forward(self, pc: torch.Tensor, queries: torch.Tensor = None,
                 block_size: int = 100000, active=None) -> dict:
         """
@@ -412,20 +441,23 @@ class PointNetAutoEncoder(nn.Module):
         if 'sdf' in active:
             if queries is None:
                 raise ValueError("queries must be provided when 'sdf' is active")
+            z_sdf = self.proj_sdf(latent) if self.proj_sdf is not None else latent
             if queries.shape[1] > block_size:
                 chunks = []
                 for i in range(math.ceil(queries.shape[1] / block_size)):
                     q_chunk = queries[:, i*block_size:(i+1)*block_size]
-                    chunks.append(self.sdf_decoder(latent, q_chunk))
+                    chunks.append(self.sdf_decoder(z_sdf, q_chunk))
                 result['o'] = torch.cat(chunks, dim=1)
             else:
-                result['o'] = self.sdf_decoder(latent, queries)
+                result['o'] = self.sdf_decoder(z_sdf, queries)
 
         if 'pc' in active:
-            result['pc'] = self.pc_decoder(latent)
+            z_pc = self.proj_pc(latent) if self.proj_pc is not None else latent
+            result['pc'] = self.pc_decoder(z_pc)
 
         if 'occ' in active and self.occ_decoder is not None:
-            result['occ'] = self.occ_decoder(latent)
+            z_occ = self.proj_occ(latent) if self.proj_occ is not None else latent
+            result['occ'] = self.occ_decoder(z_occ)
 
         return result
 
@@ -437,7 +469,7 @@ def pointnet_deepsdf(pc_size=8192, num_pc_points=8192, use_checkpoint=False,
                      enc_fc_dim=512, sdf_hidden_dim=512, n_sdf_layers=8,
                      sdf_dropout=0.2, sdf_skip_layer=4, pc_hidden_dim=256,
                      voxel_resolution=0, voxel_base_channels=256,
-                     occ_decoder_type='none'):
+                     occ_decoder_type='none', use_dec_projections=False):
     """Fully configurable PointNet + DeepSDF autoencoder."""
     return PointNetAutoEncoder(
         latent_dim=latent_dim, enc_dims=tuple(enc_dims),
@@ -448,4 +480,5 @@ def pointnet_deepsdf(pc_size=8192, num_pc_points=8192, use_checkpoint=False,
         voxel_resolution=voxel_resolution,
         voxel_base_channels=voxel_base_channels,
         occ_decoder_type=occ_decoder_type,
+        use_dec_projections=use_dec_projections,
     )

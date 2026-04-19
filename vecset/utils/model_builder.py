@@ -22,6 +22,7 @@ def build_model(cfg, device='cpu'):
         voxel_resolution=getattr(cfg.decoder, 'voxel_resolution', 0),
         voxel_base_channels=getattr(cfg.decoder, 'voxel_base_channels', 256),
         occ_decoder_type=getattr(cfg.decoder, 'occ_decoder_type', 'none'),
+        use_dec_projections=getattr(cfg.model, 'use_dec_projections', False),
     )
     if 'xattn_pc' in cfg.model.arch:
         model_kwargs['pc_decoder_layers'] = getattr(cfg.decoder, 'pc_decoder_layers', 4)
