@@ -137,10 +137,23 @@ def main(cfg):
             model, device_ids=[cfg.gpu], find_unused_parameters=False)
     model_without_ddp = model.module if cfg.distributed else model
 
-    optimizer   = torch.optim.AdamW(model_without_ddp.parameters(),
-                                    lr=cfg.lr, weight_decay=cfg.optimizer.weight_decay)
     loss_scaler = NativeScaler()
     criterion   = torch.nn.L1Loss()
+
+    if getattr(cfg.optimizer, 'separate_decoders', False):
+        m = model_without_ddp
+        _make_opt = lambda params: torch.optim.AdamW(
+            params, lr=cfg.lr, weight_decay=cfg.optimizer.weight_decay)
+        optimizer = [
+            _make_opt(list(m.encoder.parameters())),
+            _make_opt(list(m.sdf_decoder.parameters())),
+            _make_opt(list(m.pc_decoder.parameters())),
+            _make_opt(list(m.occ_decoder.parameters())),
+        ]
+        print("Using separate AdamW optimizers: encoder / sdf / pc / occ")
+    else:
+        optimizer = torch.optim.AdamW(model_without_ddp.parameters(),
+                                      lr=cfg.lr, weight_decay=cfg.optimizer.weight_decay)
 
     misc.load_model(args=cfg, model_without_ddp=model_without_ddp,
                     optimizer=optimizer, loss_scaler=loss_scaler)
@@ -168,9 +181,13 @@ def main(cfg):
         print(f'Encoder FROZEN ({n_frozen/1e6:.2f}M params). '
               f'Trainable: {n_trainable/1e6:.2f}M params.')
         # Rebuild optimizer over trainable params only
-        optimizer = torch.optim.AdamW(
-            [p for p in model_without_ddp.parameters() if p.requires_grad],
-            lr=cfg.lr, weight_decay=cfg.optimizer.weight_decay)
+        if isinstance(optimizer, list):
+            # Separate-optimizer mode: drop the encoder optimizer, keep decoder ones
+            optimizer = optimizer[1:]  # [sdf, pc, occ]
+        else:
+            optimizer = torch.optim.AdamW(
+                [p for p in model_without_ddp.parameters() if p.requires_grad],
+                lr=cfg.lr, weight_decay=cfg.optimizer.weight_decay)
 
     if global_rank == 0:
         save_config(cfg, cfg.output_dir)

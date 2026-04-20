@@ -546,7 +546,9 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
         if epochs_since_start < consistency_ramp_epochs:
             lambda_consistency = lambda_consistency * (epochs_since_start / consistency_ramp_epochs)
 
-    optimizer.zero_grad()
+    _opts = optimizer if isinstance(optimizer, (list, tuple)) else [optimizer]
+    for _opt in _opts:
+        _opt.zero_grad()
 
     if log_writer is not None:
         print('log_dir: {}'.format(log_writer.log_dir))
@@ -704,7 +706,8 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                     parameters=model.parameters(), create_graph=False,
                     update_grad=(data_iter_step + 1) % accum_iter == 0)
         if (data_iter_step + 1) % accum_iter == 0:
-            optimizer.zero_grad()
+            for _opt in _opts:
+                _opt.zero_grad()
 
         torch.cuda.synchronize()
 
@@ -733,7 +736,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             if alpha is not None:
                 metric_logger.update(sdf_occ_alpha=alpha)
 
-        max_lr = max(g["lr"] for g in optimizer.param_groups)
+        max_lr = max(g["lr"] for opt in _opts for g in opt.param_groups)
         metric_logger.update(lr=max_lr)
 
         loss_value_reduce = misc.all_reduce_mean(loss_value)

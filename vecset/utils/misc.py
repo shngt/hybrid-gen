@@ -259,15 +259,17 @@ class NativeScalerWithGradNormCount:
 
     def __call__(self, loss, optimizer, clip_grad=None, parameters=None, create_graph=False, update_grad=True):
         self._scaler.scale(loss).backward(create_graph=create_graph)
+        opts = optimizer if isinstance(optimizer, (list, tuple)) else [optimizer]
         if update_grad:
+            for opt in opts:
+                self._scaler.unscale_(opt)
             if clip_grad is not None:
                 assert parameters is not None
-                self._scaler.unscale_(optimizer)  # unscale the gradients of optimizer's assigned params in-place
                 norm = torch.nn.utils.clip_grad_norm_(parameters, clip_grad)
             else:
-                self._scaler.unscale_(optimizer)
                 norm = get_grad_norm_(parameters)
-            self._scaler.step(optimizer)
+            for opt in opts:
+                self._scaler.step(opt)
             self._scaler.update()
         else:
             norm = None
@@ -300,15 +302,18 @@ def save_model(args, epoch, model, model_without_ddp, optimizer, loss_scaler):
     epoch_name = str(epoch)
     if loss_scaler is not None:
         checkpoint_paths = [output_dir / ('checkpoint-%s.pth' % epoch_name)]
+        opt_state = ([opt.state_dict() for opt in optimizer]
+                     if isinstance(optimizer, (list, tuple))
+                     else optimizer.state_dict())
+        opt_key = 'optimizer_list' if isinstance(optimizer, (list, tuple)) else 'optimizer'
         for checkpoint_path in checkpoint_paths:
             to_save = {
                 'model': model_without_ddp.state_dict(),
-                'optimizer': optimizer.state_dict(),
+                opt_key: opt_state,
                 'epoch': epoch,
                 'scaler': loss_scaler.state_dict(),
                 'args': args,
             }
-
             save_on_master(to_save, checkpoint_path)
     else:
         client_state = {'epoch': epoch}
@@ -356,8 +361,12 @@ def load_model(args, model_without_ddp, optimizer, loss_scaler):
             state = remap
         model_without_ddp.load_state_dict(state)
         print("Resume checkpoint %s" % args.resume)
-        if 'optimizer' in checkpoint and 'epoch' in checkpoint and not (hasattr(args, 'eval') and args.eval):
-            optimizer.load_state_dict(checkpoint['optimizer'])
+        if 'epoch' in checkpoint and not (hasattr(args, 'eval') and args.eval):
+            if 'optimizer_list' in checkpoint and isinstance(optimizer, (list, tuple)):
+                for opt, sd in zip(optimizer, checkpoint['optimizer_list']):
+                    opt.load_state_dict(sd)
+            elif 'optimizer' in checkpoint and not isinstance(optimizer, (list, tuple)):
+                optimizer.load_state_dict(checkpoint['optimizer'])
             args.start_epoch = checkpoint['epoch'] + 1
             if 'scaler' in checkpoint:
                 loss_scaler.load_state_dict(checkpoint['scaler'])
