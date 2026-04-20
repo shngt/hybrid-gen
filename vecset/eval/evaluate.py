@@ -156,6 +156,14 @@ def main():
     out_dir = Path(cfg.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # Derive epoch suffix from checkpoint filename: checkpoint-500.pth → _ep500.
+    # checkpoint-999.pth keeps no suffix so existing downstream code is unaffected.
+    import re as _re
+    _ckpt_stem = Path(cfg.resume).stem  # e.g. "checkpoint-500"
+    _m = _re.search(r'checkpoint-(\d+)$', _ckpt_stem)
+    _ep = int(_m.group(1)) if _m else None
+    _ep_suffix = f'_ep{_ep}' if (_ep is not None and _ep != 999) else ''
+
     def _dump(name, payload):
         path = out_dir / name
         with open(path, 'w') as f:
@@ -165,7 +173,7 @@ def main():
 
     if eval_sdf and sdf_chamfer_vals:
         arr = np.array(sdf_chamfer_vals)
-        _dump(f'eval_mesh_r{cli.mesh_resolution}_{cli.split}.json', {
+        _dump(f'eval_mesh_r{cli.mesh_resolution}_{cli.split}{_ep_suffix}.json', {
             'decoder_mode':   'sdf',
             'n_shapes':       len(arr),
             'n_skipped':      n_skipped_mesh,
@@ -175,12 +183,13 @@ def main():
             'resolution':     cli.mesh_resolution,
             'n_points':       cli.n_points,
             'split':          cli.split,
+            'epoch':          _ep,
             'checkpoint':     str(cfg.resume),
         })
 
     if eval_pc and pc_chamfer_vals:
         arr = np.array(pc_chamfer_vals)
-        _dump(f'eval_pc_{cli.split}.json', {
+        _dump(f'eval_pc_{cli.split}{_ep_suffix}.json', {
             'decoder_mode':   'pc',
             'n_shapes':       len(arr),
             'n_skipped':      0,
@@ -189,12 +198,13 @@ def main():
             'chamfer_std':    float(arr.std()),
             'n_points':       cli.n_points,
             'split':          cli.split,
+            'epoch':          _ep,
             'checkpoint':     str(cfg.resume),
         })
 
     if eval_occ and occ_iou_vals:
         arr = np.array(occ_iou_vals)
-        _dump(f'eval_occ_r{cli.occ_resolution}_{cli.split}.json', {
+        _dump(f'eval_occ_r{cli.occ_resolution}_{cli.split}{_ep_suffix}.json', {
             'n_shapes':   len(arr),
             'iou_mean':   float(arr.mean()),
             'iou_median': float(np.median(arr)),
@@ -202,6 +212,7 @@ def main():
             'threshold':  cli.occ_threshold,
             'resolution': cli.occ_resolution,
             'split':      cli.split,
+            'epoch':      _ep,
             'checkpoint': str(cfg.resume),
         })
 
