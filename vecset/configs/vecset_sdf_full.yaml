@@ -1,0 +1,21 @@
+# VecSet SDF-only decoder, full ShapeNet dataset, 4-GPU training
+# Effective batch = batch_size(4) * accum_iter(4) * world_size(4) = 64  (matches base.yaml default)
+
+model:
+  arch: point_vec1024x16_dim1024_depth24_nb
+
+decoder:
+  active: [sdf]
+
+train:
+  batch_size: 4
+  accum_iter: 4
+  epochs: 300
+
+data:
+  folder: /scratch/09030/shngt/3d_joint_rep/data/shapenet_npz
+  num_workers: 8
+  pin_mem: true
+
+output_dir: output/ae/vecset_sdf_full
+log_dir: output/ae/vecset_sdf_full

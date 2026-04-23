@@ -1,0 +1,25 @@
+# Phase 2 Intervention C — restore blr to base.yaml default / Biao's value (5e-5).
+# Single-variable change vs sdf_ld32_repro: optimizer.blr 1e-4 → 5e-5.
+model:
+  arch: point_vec1024x32_dim1024_depth24_nb
+  point_cloud_size: 8192
+  use_checkpoint: true
+  use_normals: false
+decoder:
+  active: [sdf]
+  use_eikonal: true
+  use_consistency: false
+  gt_pc_size: 8192
+train:
+  epochs: 800
+  warmup_epochs: 40
+  batch_size: 8
+  accum_iter: 8
+optimizer:
+  blr: 5.0e-5
+  weight_decay: 0.01
+data:
+  folder: /scratch/09030/shngt/3d_joint_rep/data/shapenet_npz
+  augment: false
+output_dir: output/ae/vecset_full_sdf_ld32_blr5e5
+log_dir: output/ae/vecset_full_sdf_ld32_blr5e5

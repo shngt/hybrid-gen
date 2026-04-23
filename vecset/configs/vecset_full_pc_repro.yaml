@@ -1,0 +1,28 @@
+# PC-only with reproduction hyperparams (blr=1e-4, wd=0.01, warmup=40, epochs=800).
+# No SDF head at train time (active=[pc]); DDP needs find_unused_parameters=True,
+# handled by train.py (fixed after the earlier PC-only run crashed on rank reduction).
+model:
+  arch: point_vec1024x16_dim1024_depth24_nb_patch_pc
+  point_cloud_size: 8192
+  use_checkpoint: true
+  use_normals: false
+decoder:
+  mode: pc
+  use_eikonal: false
+  use_consistency: false
+  pc_decoder_layers: 2
+  num_pc_points: 8192
+  gt_pc_size: 8192
+train:
+  epochs: 800
+  warmup_epochs: 40
+  batch_size: 8
+  accum_iter: 8
+optimizer:
+  blr: 1.0e-4
+  weight_decay: 0.01
+data:
+  folder: /scratch/09030/shngt/3d_joint_rep/data/shapenet_npz
+  augment: false
+output_dir: output/ae/vecset_full_pc_repro
+log_dir: output/ae/vecset_full_pc_repro

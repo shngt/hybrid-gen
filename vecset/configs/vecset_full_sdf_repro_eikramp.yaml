@@ -1,0 +1,28 @@
+# Intervention C: eikonal_ramp_epochs=100, all else identical to vecset_full_sdf_repro.
+# Single-variable change: decoder.eikonal_ramp_epochs 100 (0 in sdf_repro).
+# lambda_eikonal ramps from 0.0 at epoch 0 to 0.001 at epoch 100, held at 0.001 thereafter.
+model:
+  arch: point_vec1024x16_dim1024_depth24_nb
+  point_cloud_size: 8192
+  use_checkpoint: true
+  use_normals: false
+decoder:
+  mode: sdf
+  use_eikonal: true
+  eikonal_ramp_epochs: 100
+  sdf_clamp: null
+  use_consistency: false
+  gt_pc_size: 8192
+train:
+  epochs: 800
+  warmup_epochs: 40
+  batch_size: 8
+  accum_iter: 8
+optimizer:
+  blr: 1.0e-4
+  weight_decay: 0.01
+data:
+  folder: /scratch/09030/shngt/3d_joint_rep/data/shapenet_npz
+  augment: false
+output_dir: output/ae/vecset_full_sdf_repro_eikramp
+log_dir: output/ae/vecset_full_sdf_repro_eikramp

@@ -1,0 +1,26 @@
+# Reproduction of original VecSetX SDF-only on ShapeNet.
+# FPS queries (point_*) + NormalizedBottleneck (_nb), SDF-only head (no _patch_pc).
+# Optimizer/schedule match 1zb/VecSetX main_ae.py: blr=1e-4, wd=0.01, warmup=40, epochs=800.
+model:
+  arch: point_vec1024x16_dim1024_depth24_nb
+  point_cloud_size: 8192
+  use_checkpoint: true
+  use_normals: false
+decoder:
+  mode: sdf
+  use_eikonal: true
+  use_consistency: false
+  gt_pc_size: 8192
+train:
+  epochs: 800
+  warmup_epochs: 40
+  batch_size: 8
+  accum_iter: 8       # eff_batch = 8 * 8 * 4_gpus = 256 (matches original)
+optimizer:
+  blr: 1.0e-4
+  weight_decay: 0.01
+data:
+  folder: /scratch/09030/shngt/3d_joint_rep/data/shapenet_npz
+  augment: false
+output_dir: output/ae/vecset_full_sdf_repro
+log_dir: output/ae/vecset_full_sdf_repro

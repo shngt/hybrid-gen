@@ -1,0 +1,26 @@
+# Full-scale VecSet SDF+PC joint (depth24, dim1024, M=1024, latent_dim=16)
+model:
+  arch: point_vec1024x16_dim1024_depth24_nb_patch_pc
+  point_cloud_size: 8192
+  use_checkpoint: true
+  use_normals: false
+decoder:
+  mode: both
+  lambda_pc: 1.0
+  use_eikonal: true
+  use_consistency: false
+  pc_decoder_layers: 2
+  num_pc_points: 8192
+  gt_pc_size: 8192
+train:
+  epochs: 300
+  batch_size: 8
+  accum_iter: 8
+optimizer:
+  blr: 5.0e-5
+  weight_decay: 0.05
+data:
+  folder: /scratch/09030/shngt/3d_joint_rep/data/shapenet_npz
+  augment: false
+output_dir: output/ae/vecset_full_both
+log_dir: output/ae/vecset_full_both
