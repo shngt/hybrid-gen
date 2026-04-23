@@ -587,11 +587,18 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     accum_iter       = args.train.accum_iter
     active           = set(args.decoder.active)
     lambda_near      = args.decoder.lambda_near
-    lambda_eikonal   = args.decoder.lambda_eikonal
     n_vol            = args.decoder.n_vol
     lambda_pc        = args.decoder.lambda_pc
     lambda_normal_pc = args.decoder.lambda_normal_pc
     use_eikonal      = args.decoder.use_eikonal
+    # Eikonal ramp: linearly increase lambda_eikonal from 0 → target over eikonal_ramp_epochs
+    _lambda_eikonal_target = args.decoder.lambda_eikonal
+    _eikonal_ramp = getattr(args.decoder, 'eikonal_ramp_epochs', 0)
+    if use_eikonal and _eikonal_ramp > 0:
+        lambda_eikonal = min(_lambda_eikonal_target,
+                             _lambda_eikonal_target * epoch / _eikonal_ramp)
+    else:
+        lambda_eikonal = _lambda_eikonal_target
     sdf_clamp        = args.decoder.sdf_clamp
     use_consistency  = args.decoder.use_consistency
     use_occ          = getattr(args.decoder, 'voxel_resolution', 0) > 0
@@ -966,6 +973,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                 log_writer.add_scalar('train/loss_surface', sdf_losses['surface'].item(), epoch_1000x)
                 if use_eikonal:
                     log_writer.add_scalar('train/loss_eikonal',    sdf_losses['eikonal'].item(),    epoch_1000x)
+                    log_writer.add_scalar('train/lambda_eikonal',  lambda_eikonal,                  epoch_1000x)
                 if 'consistency' in sdf_losses:
                     log_writer.add_scalar('train/loss_consistency', sdf_losses['consistency'].item(), epoch_1000x)
                     log_writer.add_scalar('train/loss_norm_align',  sdf_losses['norm_align'].item(),  epoch_1000x)

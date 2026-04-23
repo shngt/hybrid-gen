@@ -57,6 +57,7 @@ decoder:
   # Optional regularizers
   lambda_normal_pc: 0.1 # weight for normal alignment loss in surfel PC decoder (use_normals=true)
   use_eikonal: true     # whether to compute eikonal regularization
+  eikonal_ramp_epochs: 0  # if >0, ramp lambda_eikonal from 0→lambda_eikonal over this many epochs
   sdf_clamp: null       # clamp SDF pred+GT to [-delta, delta]; null = no clamping (DeepSDF: 0.1)
   sdf_sign_err_eps: 0.05 # |gt_sdf|<eps band used for the sign-error val metric (MC-topology-sensitive)
   use_consistency: false  # IGR-style consistency: f(p)^2 + lambda_normal*||n - grad_f/|grad_f|||^2
