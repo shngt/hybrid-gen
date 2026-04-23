@@ -133,8 +133,12 @@ def main(cfg):
     print(f"decoder.active={list(cfg.decoder.active)}  decoder.lambda_pc={cfg.decoder.lambda_pc}")
 
     if cfg.distributed:
+        active = set(cfg.decoder.active)
+        # SDF head is always instantiated; PC head is present for xattn_pc/patch_pc arches.
+        # DDP needs find_unused_parameters=True whenever an instantiated head is inactive.
         model = torch.nn.parallel.DistributedDataParallel(
-            model, device_ids=[cfg.gpu], find_unused_parameters=False)
+            model, device_ids=[cfg.gpu],
+            find_unused_parameters=not {'sdf', 'pc'}.issubset(active))
     model_without_ddp = model.module if cfg.distributed else model
 
     loss_scaler = NativeScaler()
