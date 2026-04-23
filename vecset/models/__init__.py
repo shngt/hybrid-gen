@@ -12,6 +12,7 @@ try:
         point_vec512x16_dim512_depth8_nb_patch_pc,
         learnable_vec1024x16_dim1024_depth24_nb_patch_pc,
         point_vec1024x16_dim1024_depth24_nb_patch_pc,
+        point_vec1024x32_dim1024_depth24_nb_patch_pc,
     )
 except ImportError:
     pass  # torch_cluster not available; VecSet architectures disabled

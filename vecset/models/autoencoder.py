@@ -535,6 +535,20 @@ def point_vec1024x16_dim1024_depth24_nb_patch_pc(pc_size=8192, num_pc_points=819
         use_checkpoint=use_checkpoint,
     )
 
+# Full + FPS queries + latent_dim=32 (matches original VecSetX reference checkpoint)
+def point_vec1024x32_dim1024_depth24_nb_patch_pc(pc_size=8192, num_pc_points=8192,
+                                                    pc_decoder_layers=2, use_checkpoint=False, **kwargs):
+    return create_autoencoder(
+        depth=24, dim=1024, M=1024,
+        N=pc_size, query_type='point',
+        bottleneck=NormalizedBottleneck,
+        bottleneck_args={'dim': 1024, 'latent_dim': 32},
+        num_pc_points=num_pc_points,
+        pc_decoder_type='patch',
+        pc_decoder_layers=pc_decoder_layers,
+        use_checkpoint=use_checkpoint,
+    )
+
 
 # ── Chamfer distance ────────────────────────────────────────────────────────
 
