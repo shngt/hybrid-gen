@@ -76,7 +76,7 @@ def process_one(mesh_path: str, save_path: str) -> bool:
         # Box-normalize to [-0.9, 0.9]^3
         shifts = (vw.max(axis=0) + vw.min(axis=0)) / 2
         vw -= shifts
-        scale = (1.0 / np.abs(vw).max()) * 0.9
+        scale = (1.0 / np.abs(vw).max()) * 0.99
         vw = (vw * scale).astype(np.float32)
 
         # Surface points + normals
@@ -254,8 +254,8 @@ def main():
                 w.writerow([category, mid, category])
 
     csv_dir = Path(args.output_dir)
-    write_csv(csv_dir / "shapenet_train.csv", train_ids, args.category)
-    write_csv(csv_dir / "shapenet_val.csv",   val_ids,   args.category)
+    write_csv(csv_dir / f"shapenet_train_{args.category}.csv", train_ids, args.category)
+    write_csv(csv_dir / f"shapenet_val_{args.category}.csv",   val_ids,   args.category)
 
     print(f"Train: {len(train_ids)}  Val: {len(val_ids)}")
     print(f"CSVs written to {csv_dir}/shapenet_train.csv and shapenet_val.csv")
