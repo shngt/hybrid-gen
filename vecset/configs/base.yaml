@@ -6,6 +6,18 @@ train:
   accum_iter: 16
   seed: 0
   clip_grad: 1.0
+  # Per-decoder best-metric checkpoints. See notes/eval_sweep_ep500-900.md for
+  # the motivation (SDF and Occ best epochs can diverge 300+ epochs under
+  # unstable training; a single "best" picks a poor compromise).
+  save_best: true
+  best_save_start_epoch: 0    # ignore val stats before this epoch (cold start)
+  # Optional low-res marching-cubes sanity on a fixed val subset. Catches
+  # SDF topology collapses that L1-on-sampled-points hides. Off by default
+  # (cheap — ~1-2s — but still non-zero cost); set val_mc_every>0 to enable.
+  val_mc_every: 0             # epochs between MC checks; 0 disables
+  val_mc_n_shapes: 8          # subset size
+  val_mc_resolution: 64       # grid side
+  val_mc_n_samples: 2048      # Chamfer samples per shape
 
 # ── Optimizer ─────────────────────────────────────────────────────────────────
 optimizer:
@@ -46,6 +58,7 @@ decoder:
   lambda_normal_pc: 0.1 # weight for normal alignment loss in surfel PC decoder (use_normals=true)
   use_eikonal: true     # whether to compute eikonal regularization
   sdf_clamp: null       # clamp SDF pred+GT to [-delta, delta]; null = no clamping (DeepSDF: 0.1)
+  sdf_sign_err_eps: 0.05 # |gt_sdf|<eps band used for the sign-error val metric (MC-topology-sensitive)
   use_consistency: false  # IGR-style consistency: f(p)^2 + lambda_normal*||n - grad_f/|grad_f|||^2
   consistency_start_epoch: 0  # epoch at which consistency loss activates (0 = from start)
   lambda_normal: 0.01     # weight for normal alignment term in consistency loss
@@ -55,7 +68,8 @@ decoder:
   voxel_resolution: 0        # 0 = disabled; set to 32/64/128 to enable legacy occupancy decoder
   voxel_base_channels: 256   # base channel count in occupancy decoder (halved each upsample)
   occ_decoder_type: none     # none | film | dcgan | legacy — selects occupancy decoder variant
-  lambda_occ: 1.0            # weight on occupancy BCE loss
+  lambda_occ: 1.0            # weight on combined occ loss (BCE + Dice) in total loss
+  lambda_occ_dice: 1.0      # weight on Dice term relative to BCE (0 = pure BCE)
   # SDF-Occ consistency loss (requires both sdf and occ in active)
   sdf_occ_consistency_type: chamfer      # chamfer (surface-face Chamfer+normal) | margin (hinge on sign)
   sdf_occ_consistency_start_epoch: 1001  # epoch at which SDF-occ consistency activates

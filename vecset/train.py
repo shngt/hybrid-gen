@@ -195,6 +195,13 @@ def main(cfg):
     print(f"Training for {cfg.train.epochs} epochs")
     start_time = time.time()
 
+    # Per-decoder best-score tracking. Scores are stored as "lower is better";
+    # occ_iou is negated so the same comparison works everywhere.
+    save_best = bool(getattr(cfg.train, 'save_best', True))
+    best_save_start_epoch = int(getattr(cfg.train, 'best_save_start_epoch', 0))
+    best_scores = {'sdf': float('inf'), 'pc': float('inf'), 'occ': float('inf')}
+    active_decoders = set(cfg.decoder.active)
+
     for epoch in range(cfg.start_epoch, cfg.train.epochs):
         if cfg.distributed:
             data_loader_train.sampler.set_epoch(epoch)
@@ -221,6 +228,33 @@ def main(cfg):
                 model=model, model_without_ddp=model_without_ddp,
                 optimizer=optimizer, loss_scaler=loss_scaler,
             )
+
+        # Per-decoder best-metric checkpoints. See notes/eval_sweep_ep500-900.md
+        # for why we need separate ones: SDF and Occ best epochs can diverge by
+        # 300+ epochs under unstable training (both-chamfer triplets).
+        # `sdf_sign_err` (preferred) / `mc_cd_subset` (if enabled) are sensitive
+        # to the topology collapse that `loss_near` hides.
+        if (cfg.output_dir and save_best and epoch >= best_save_start_epoch
+                and misc.is_main_process()):
+            candidates = []
+            if 'sdf' in active_decoders:
+                sdf_score = val_stats.get('mc_cd_subset',
+                            val_stats.get('sdf_sign_err',
+                            val_stats.get('loss_near', float('inf'))))
+                candidates.append(('sdf', sdf_score))
+            if 'pc' in active_decoders and 'loss_chamfer' in val_stats:
+                candidates.append(('pc', val_stats['loss_chamfer']))
+            if 'occ' in active_decoders and 'occ_iou' in val_stats:
+                candidates.append(('occ', -val_stats['occ_iou']))  # negate: lower is better
+            for tag, score in candidates:
+                if score < best_scores[tag]:
+                    best_scores[tag] = score
+                    misc.save_best_model(
+                        args=cfg, epoch=epoch,
+                        model=model, model_without_ddp=model_without_ddp,
+                        optimizer=optimizer, loss_scaler=loss_scaler,
+                        tag=tag, score=score,
+                    )
 
         log_stats = {
             'epoch': epoch,

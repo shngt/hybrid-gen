@@ -243,7 +243,9 @@ def sdf_occ_margin_consistency(model, latent, occ_logits, margin,
     device = latent.device
     R = occ_logits.shape[-1]
 
-    coords = torch.linspace(-1 + 1.0 / R, 1 - 1.0 / R, R, device=device)
+    # Match preprocess_shapenet.py — corner grid linspace(-1, 1, R). The occ
+    # decoder was trained so voxel (i,j,k) corresponds to this world point.
+    coords = torch.linspace(-1.0, 1.0, R, device=device)
     xx, yy, zz = torch.meshgrid(coords, coords, coords, indexing='ij')
     voxel_centers = torch.stack([xx, yy, zz], dim=-1).reshape(-1, 3)  # [R^3, 3]
 
@@ -326,8 +328,9 @@ def sdf_occ_deadzone_consistency(model, latent, occ_logits, cell_width=None,
         margin_mult = cell_mult        # pure sign-hinge (back-compat)
     margin = margin_mult * cell_width
 
-    # Voxel-centre coordinates, shared across batch
-    coords = torch.linspace(-1 + 1.0 / R, 1 - 1.0 / R, R, device=device)
+    # Match preprocess_shapenet.py — corner grid linspace(-1, 1, R). The occ
+    # decoder was trained so voxel (i,j,k) corresponds to this world point.
+    coords = torch.linspace(-1.0, 1.0, R, device=device)
     xx, yy, zz = torch.meshgrid(coords, coords, coords, indexing='ij')
     voxel_centers = torch.stack([xx, yy, zz], dim=-1).reshape(-1, 3)   # [R³, 3]
 
@@ -355,6 +358,65 @@ def sdf_occ_deadzone_consistency(model, latent, occ_logits, cell_width=None,
 
     # Margin hinge on signed product, gated by dead zone
     loss = (F.relu(margin - target * sdf_pred) * mask).mean()
+    return loss, sdf_pred.detach().abs().mean()
+
+
+def sdf_occ_l2_consistency(model, latent, occ_out, resolution=64,
+                            n_samples=4096, sdf_clamp=None,
+                            boundary_bias_floor=0.01, detach_sdf=False):
+    """Plain L2 between SDF decoder and Occ decoder at sampled voxel centres.
+
+    Assumes the occ decoder was trained with `occ_loss_type` in `{sdf_l1, sdf_l2}`,
+    so its channel *is* a signed-distance prediction rather than a logit. We
+    therefore compare the two predictions directly:
+
+        loss = mean( (sdf_decoder(latent, p) - occ_out(p))² )
+
+    Sampling is boundary-biased using the occ decoder's own distance field:
+    weight ∝ 1 / (|occ_out| + band). This focuses learning where the surface
+    is, mirroring the margin variant, but without any hinge / tanh logic.
+
+    Args:
+        latent:      [B, latent_dim]
+        occ_out:     [B, 1, R, R, R] — raw occ decoder output (interpreted as SDF)
+        resolution:  ignored (kept for API symmetry with other cons fns)
+        n_samples:   voxel centres sampled per batch item
+        sdf_clamp:   if set, both predictions clamped to [-c, c] before L2
+        detach_sdf:  stop gradient through sdf_pred (encoder gradient still
+                     flows via occ path; see CLAUDE.md design notes)
+    Returns:
+        loss:      scalar
+        abs_mean:  mean |sdf_pred| at sampled voxels (for monitoring)
+    """
+    B = latent.shape[0]
+    device = latent.device
+    R = occ_out.shape[-1]
+
+    # Match preprocess_shapenet.py — corner grid linspace(-1, 1, R). The occ
+    # decoder was trained so voxel (i,j,k) corresponds to this world point.
+    coords = torch.linspace(-1.0, 1.0, R, device=device)
+    xx, yy, zz = torch.meshgrid(coords, coords, coords, indexing='ij')
+    voxel_centers = torch.stack([xx, yy, zz], dim=-1).reshape(-1, 3)   # [R³, 3]
+
+    occ_flat = occ_out.squeeze(1).reshape(B, -1)                       # [B, R³]
+
+    # Boundary-bias by the occ field's own distance: near-surface voxels weighted higher
+    sample_w = (1.0 / (occ_flat.detach().abs() + boundary_bias_floor))
+    idx = torch.multinomial(sample_w, n_samples, replacement=True)     # [B, n]
+
+    sampled_pts = voxel_centers[idx]                                    # [B, n, 3]
+    occ_at = torch.gather(occ_flat, 1, idx)                             # [B, n] — carries grad
+
+    sdf_decoder = model.module.sdf_decoder if hasattr(model, 'module') else model.sdf_decoder
+    sdf_pred = sdf_decoder(latent, sampled_pts)                         # [B, n]
+    if detach_sdf:
+        sdf_pred = sdf_pred.detach()
+
+    if sdf_clamp is not None:
+        sdf_pred = sdf_pred.clamp(-sdf_clamp, sdf_clamp)
+        occ_at   = occ_at.clamp(-sdf_clamp, sdf_clamp)
+
+    loss = (sdf_pred - occ_at).pow(2).mean()
     return loss, sdf_pred.detach().abs().mean()
 
 
@@ -403,6 +465,41 @@ def cross_decoder_consistency(model, latent, pc_pred, lambda_normal,
 
     loss = sdf_at_pred.pow(2).mean() + lambda_normal * norm_align
     return loss, norm_align
+
+
+def build_manifold_latents(latent, interp_enabled=True, noise_enabled=True,
+                           noise_std=0.1, noise_std_mode='fraction'):
+    """Synthesize on-manifold latents from a batch of real encoder latents.
+
+    Used to apply self-consistency losses (cross-cons, sdf-occ cons) at points
+    that are not in the training set, pushing the decoder pair to agree across
+    a richer region of the latent space.
+
+    Returns a list of tensors each with the same [B, D] shape as `latent`.
+    Keeps the real latent in the autograd graph so the encoder is also pulled
+    by the manifold losses.
+
+    Args:
+        interp_enabled: if True, add α·z_i + (1-α)·z_{perm(i)}, α ~ U[0,1].
+        noise_enabled:  if True, add z_i + σ · N(0, 1).
+        noise_std:      scalar σ.
+        noise_std_mode: 'fraction' multiplies σ by detached per-dim batch std
+                        of the latent (scale-invariant to whatever the encoder
+                        settles on); 'absolute' uses σ as-is.
+    """
+    out = []
+    B, D = latent.shape
+    if interp_enabled and B > 1:
+        idx = torch.randperm(B, device=latent.device)
+        alpha = torch.rand(B, 1, device=latent.device, dtype=latent.dtype)
+        out.append(alpha * latent + (1.0 - alpha) * latent[idx])
+    if noise_enabled:
+        if noise_std_mode == 'fraction':
+            scale = noise_std * latent.detach().std(dim=0, keepdim=True)  # [1, D]
+        else:
+            scale = noise_std
+        out.append(latent + torch.randn_like(latent) * scale)
+    return out
 
 
 def _latent_grad_norm(loss, latent):
@@ -499,7 +596,14 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     use_consistency  = args.decoder.use_consistency
     use_occ          = getattr(args.decoder, 'voxel_resolution', 0) > 0
     lambda_occ       = getattr(args.decoder, 'lambda_occ', 1.0)
-    occ_criterion    = torch.nn.BCEWithLogitsLoss() if use_occ else None
+    # occ_loss_type: 'bce' (binary occ_grid, default), 'sdf_l1', or 'sdf_l2' (dense mesh SDF).
+    # sdf_l{1,2} reinterprets the occ decoder's channel as a per-voxel signed distance
+    # supervised by the mesh-accurate sdf_grid. L1 matches DeepSDF; L2 is legacy.
+    occ_loss_type    = getattr(args.decoder, 'occ_loss_type', 'bce')
+    occ_is_sdf       = occ_loss_type in ('sdf_l1', 'sdf_l2')
+    occ_sdf_clamp    = getattr(args.decoder, 'occ_sdf_clamp', sdf_clamp)
+    occ_criterion    = (torch.nn.BCEWithLogitsLoss()
+                        if use_occ and occ_loss_type == 'bce' else None)
     consistency_start_epoch = getattr(args.decoder, 'consistency_start_epoch', 0)
     consistency_ramp_epochs = getattr(args.decoder, 'consistency_ramp_epochs', 0)
     # Only activate consistency loss once we've reached the start epoch
@@ -530,6 +634,10 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     sdf_occ_deadzone_cell_mult  = getattr(args.decoder, 'sdf_occ_deadzone_cell_mult', 1.0)
     sdf_occ_deadzone_margin_mult = getattr(args.decoder, 'sdf_occ_deadzone_margin_mult', None)
     sdf_occ_deadzone_detach_sdf = getattr(args.decoder, 'sdf_occ_deadzone_detach_sdf', False)
+    # L2-type consistency (requires occ_loss_type in {sdf_l1, sdf_l2})
+    sdf_occ_l2_n_samples  = getattr(args.decoder, 'sdf_occ_l2_n_samples', 4096)
+    sdf_occ_l2_clamp      = getattr(args.decoder, 'sdf_occ_l2_clamp', occ_sdf_clamp)
+    sdf_occ_l2_detach_sdf = getattr(args.decoder, 'sdf_occ_l2_detach_sdf', False)
     use_sdf_occ_cons = (use_occ and 'sdf' in active and 'occ' in active
                         and sdf_occ_cons_start <= epoch < sdf_occ_cons_end)
     alpha = None
@@ -540,6 +648,16 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     use_normals      = args.model.use_normals
     bidirectional_consistency = getattr(args.decoder, 'bidirectional_consistency', False)
     lambda_consistency = getattr(args.decoder, 'lambda_consistency', 1.0)
+    # Manifold consistency (1a): apply the same cons losses to synthetic latents
+    # built from interpolation and/or z+noise. Activates at consistency_start_epoch.
+    use_manifold_cons        = getattr(args.decoder, 'use_manifold_consistency', False)
+    manifold_cons_weight     = getattr(args.decoder, 'manifold_consistency_weight', 1.0)
+    manifold_interp_enabled  = getattr(args.decoder, 'manifold_interp_enabled', True)
+    manifold_noise_enabled   = getattr(args.decoder, 'manifold_noise_enabled', True)
+    manifold_noise_std       = getattr(args.decoder, 'manifold_noise_std', 0.1)
+    manifold_noise_std_mode  = getattr(args.decoder, 'manifold_noise_std_mode', 'fraction')
+    if use_manifold_cons and epoch < consistency_start_epoch:
+        use_manifold_cons = False
     # Gradual ramp: linearly increase lambda_consistency over ramp period
     if use_consistency and consistency_ramp_epochs > 0:
         epochs_since_start = epoch - consistency_start_epoch
@@ -553,7 +671,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     if log_writer is not None:
         print('log_dir: {}'.format(log_writer.log_dir))
 
-    for data_iter_step, (points, labels, surface, gt_pc, surface_normals, gt_normals, _, _, occ_gt_grid) in enumerate(
+    for data_iter_step, (points, labels, surface, gt_pc, surface_normals, gt_normals, _, _, occ_gt_grid, sdf_gt_grid) in enumerate(
             metric_logger.log_every(data_loader, print_freq, header)):
 
         if data_iter_step % accum_iter == 0:
@@ -568,6 +686,8 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
         gt_normals      = gt_normals.to(device, non_blocking=True)
         if use_occ:
             occ_gt_grid = occ_gt_grid.to(device, non_blocking=True)
+            if (occ_is_sdf or sdf_occ_cons_type == 'l2') and sdf_gt_grid.numel() > 0:
+                sdf_gt_grid = sdf_gt_grid.to(device, non_blocking=True)
 
         # Build encoder input: xyz only, or xyz+normals (surfels)
         surface_enc = torch.cat([surface, surface_normals], dim=-1) if use_normals else surface
@@ -608,12 +728,21 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                     loss_normal_pc = None
                     loss_pc = loss_chamfer
 
-            # Occupancy decoder loss: dense BCE over full R³ grid
             loss_occ = None
             if 'occ' in active and use_occ and 'occ' in outputs:
-                occ_logits = outputs['occ']          # [B, 1, R, R, R]
-                occ_target = occ_gt_grid.unsqueeze(1) # [B, 1, R, R, R]
-                loss_occ = occ_criterion(occ_logits, occ_target)
+                occ_out = outputs['occ']             # [B, 1, R, R, R]
+                if occ_is_sdf:
+                    sdf_target = sdf_gt_grid.unsqueeze(1)   # [B, 1, R, R, R]
+                    pred = occ_out
+                    tgt  = sdf_target
+                    if occ_sdf_clamp is not None:
+                        pred = pred.clamp(-occ_sdf_clamp, occ_sdf_clamp)
+                        tgt  = tgt.clamp(-occ_sdf_clamp, occ_sdf_clamp)
+                    diff = pred - tgt
+                    loss_occ = diff.abs().mean() if occ_loss_type == 'sdf_l1' else diff.pow(2).mean()
+                else:  # 'bce'
+                    occ_target = occ_gt_grid.unsqueeze(1)   # [B, 1, R, R, R]
+                    loss_occ = occ_criterion(occ_out, occ_target)
 
             # Cross-decoder consistency: use predicted surfel normals
             # instead of GT normals to align SDF gradients with PC decoder
@@ -647,12 +776,85 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                         margin_mult=sdf_occ_deadzone_margin_mult,
                         detach_sdf=sdf_occ_deadzone_detach_sdf,
                     )
+                elif sdf_occ_cons_type == 'l2':
+                    sdf_occ_cons_loss, sdf_occ_pseudo_mean = sdf_occ_l2_consistency(
+                        model, outputs['latent'], occ_log,
+                        resolution=getattr(args.decoder, 'voxel_resolution', 64),
+                        n_samples=sdf_occ_l2_n_samples,
+                        sdf_clamp=sdf_occ_l2_clamp,
+                        detach_sdf=sdf_occ_l2_detach_sdf,
+                    )
                 else:  # 'chamfer' (default)
                     sdf_occ_cons_loss, sdf_occ_pseudo_mean = sdf_occ_consistency(
                         model, outputs['latent'], occ_log, alpha,
                         resolution=getattr(args.decoder, 'voxel_resolution', 64),
                         lambda_normal=lambda_normal,
                     )
+
+            # Manifold-latent consistency: run the SAME active cons losses on
+            # synthetic latents built from interpolation + z+noise. No GT is
+            # needed because cross-cons and sdf-occ cons are self-consistency.
+            manifold_cross_loss = None
+            manifold_sdf_occ_loss = None
+            if use_manifold_cons and 'latent' in outputs:
+                real_latent = outputs['latent']
+                z_list = build_manifold_latents(
+                    real_latent,
+                    interp_enabled=manifold_interp_enabled,
+                    noise_enabled=manifold_noise_enabled,
+                    noise_std=manifold_noise_std,
+                    noise_std_mode=manifold_noise_std_mode,
+                )
+                _pc_dec  = (model.module.pc_decoder  if hasattr(model, 'module') else model.pc_decoder)
+                _occ_dec = (model.module.occ_decoder if hasattr(model, 'module') else model.occ_decoder)
+                do_cross   = (cross_consistency_loss is not None) and (_pc_dec is not None)
+                do_sdf_occ = (sdf_occ_cons_loss is not None) and (_occ_dec is not None)
+                for z_syn in z_list:
+                    if do_cross:
+                        pc_syn = _pc_dec(z_syn)
+                        mc, _ = cross_decoder_consistency(
+                            model, z_syn, pc_syn,
+                            lambda_normal=lambda_normal,
+                            bidirectional=bidirectional_consistency,
+                        )
+                        manifold_cross_loss = mc if manifold_cross_loss is None else manifold_cross_loss + mc
+                    if do_sdf_occ:
+                        occ_syn = _occ_dec(z_syn)
+                        if sdf_occ_cons_type == 'margin':
+                            ms, _ = sdf_occ_margin_consistency(
+                                model, z_syn, occ_syn,
+                                margin=sdf_occ_margin,
+                                n_samples=sdf_occ_margin_n_samples,
+                                sharpness=sdf_occ_margin_sharpness,
+                                detach_sdf=sdf_occ_margin_detach_sdf,
+                            )
+                        elif sdf_occ_cons_type == 'deadzone':
+                            ms, _ = sdf_occ_deadzone_consistency(
+                                model, z_syn, occ_syn,
+                                n_samples=sdf_occ_deadzone_n_samples,
+                                sharpness=sdf_occ_deadzone_sharpness,
+                                cell_mult=sdf_occ_deadzone_cell_mult,
+                                margin_mult=sdf_occ_deadzone_margin_mult,
+                                detach_sdf=sdf_occ_deadzone_detach_sdf,
+                            )
+                        elif sdf_occ_cons_type == 'l2':
+                            ms, _ = sdf_occ_l2_consistency(
+                                model, z_syn, occ_syn,
+                                resolution=getattr(args.decoder, 'voxel_resolution', 64),
+                                n_samples=sdf_occ_l2_n_samples,
+                                sdf_clamp=sdf_occ_l2_clamp,
+                                detach_sdf=sdf_occ_l2_detach_sdf,
+                            )
+                        else:  # 'chamfer'
+                            ms, _ = sdf_occ_consistency(
+                                model, z_syn, occ_syn, alpha,
+                                resolution=getattr(args.decoder, 'voxel_resolution', 64),
+                                lambda_normal=lambda_normal,
+                            )
+                        manifold_sdf_occ_loss = ms if manifold_sdf_occ_loss is None else manifold_sdf_occ_loss + ms
+                n_syn = max(len(z_list), 1)
+                if manifold_cross_loss   is not None: manifold_cross_loss   = manifold_cross_loss   / n_syn
+                if manifold_sdf_occ_loss is not None: manifold_sdf_occ_loss = manifold_sdf_occ_loss / n_syn
 
             # Assemble total loss from active decoders
             loss = None
@@ -666,6 +868,10 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                 loss = loss + lambda_consistency * cross_consistency_loss
             if sdf_occ_cons_loss is not None:
                 loss = loss + sdf_occ_cons_weight * sdf_occ_cons_loss
+            if manifold_cross_loss is not None:
+                loss = loss + manifold_cons_weight * lambda_consistency * manifold_cross_loss
+            if manifold_sdf_occ_loss is not None:
+                loss = loss + manifold_cons_weight * sdf_occ_cons_weight * manifold_sdf_occ_loss
 
         loss_value = loss.item()
         if not math.isfinite(loss_value):
@@ -700,6 +906,12 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             if sdf_occ_cons_loss is not None:
                 grad_norms['sdf_occ_cons'] = _latent_grad_norm(
                     sdf_occ_cons_weight * sdf_occ_cons_loss, latent)
+            if manifold_cross_loss is not None:
+                grad_norms['manifold_cross_cons'] = _latent_grad_norm(
+                    manifold_cons_weight * lambda_consistency * manifold_cross_loss, latent)
+            if manifold_sdf_occ_loss is not None:
+                grad_norms['manifold_sdf_occ_cons'] = _latent_grad_norm(
+                    manifold_cons_weight * sdf_occ_cons_weight * manifold_sdf_occ_loss, latent)
 
         loss /= accum_iter
         loss_scaler(loss, optimizer, clip_grad=max_norm,
@@ -735,6 +947,10 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                                  sdf_occ_pseudo_mean=sdf_occ_pseudo_mean.item())
             if alpha is not None:
                 metric_logger.update(sdf_occ_alpha=alpha)
+        if manifold_cross_loss is not None:
+            metric_logger.update(loss_manifold_cross_cons=manifold_cross_loss.item())
+        if manifold_sdf_occ_loss is not None:
+            metric_logger.update(loss_manifold_sdf_occ_cons=manifold_sdf_occ_loss.item())
 
         max_lr = max(g["lr"] for opt in _opts for g in opt.param_groups)
         metric_logger.update(lr=max_lr)
@@ -767,6 +983,12 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                 log_writer.add_scalar('train/sdf_occ_pseudo_mean', sdf_occ_pseudo_mean.item(), epoch_1000x)
                 if alpha is not None:
                     log_writer.add_scalar('train/sdf_occ_alpha', alpha, epoch_1000x)
+            if manifold_cross_loss is not None:
+                log_writer.add_scalar('train/loss_manifold_cross_cons',
+                                      manifold_cross_loss.item(), epoch_1000x)
+            if manifold_sdf_occ_loss is not None:
+                log_writer.add_scalar('train/loss_manifold_sdf_occ_cons',
+                                      manifold_sdf_occ_loss.item(), epoch_1000x)
             if grad_norms is not None:
                 for k, v in grad_norms.items():
                     log_writer.add_scalar(f'train/grad_norm_{k}', v, epoch_1000x)
@@ -780,7 +1002,21 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
 def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                   data_loader: Iterable, device: torch.device, epoch: int,
                   log_writer=None, args=None):
-    """Validation pass — no gradient-based losses (eikonal/consistency)."""
+    """Validation pass — no gradient-based losses (eikonal/consistency).
+
+    Beyond the batch-mean losses, logs three signals tuned to catch training-time
+    SDF instabilities that L1-on-sampled-points misses (see notes/eval_sweep_ep500-900.md):
+      - sdf_sign_err : fraction of near-surface points (|sdf_gt| < eps) where
+                       SDF and GT disagree in sign. Sensitive to topology
+                       defects that sampled L1 averages away.
+      - loss_near_p99 / _max : per-point tail percentiles of |SDF error|.
+                               A handful of pathological shapes show up here
+                               even when batch means stay flat.
+      - mc_n_failed / mc_cd_subset : low-res (64³) MC on a fixed handful of
+                                     val shapes; counts empty meshes and mean
+                                     Chamfer on extracted ones. Directly measures
+                                     the thing marching cubes actually cares about.
+    """
     model.eval()
     metric_logger = misc.MetricLogger(delimiter="  ")
     header = 'Val Epoch: [{}]'.format(epoch)
@@ -792,9 +1028,27 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     use_normals  = args.model.use_normals
     use_occ      = getattr(args.decoder, 'voxel_resolution', 0) > 0
     lambda_occ   = getattr(args.decoder, 'lambda_occ', 1.0)
-    occ_criterion = torch.nn.BCEWithLogitsLoss() if use_occ else None
+    occ_loss_type = getattr(args.decoder, 'occ_loss_type', 'bce')
+    occ_is_sdf    = occ_loss_type in ('sdf_l1', 'sdf_l2')
+    occ_sdf_clamp = getattr(args.decoder, 'occ_sdf_clamp', sdf_clamp)
+    occ_criterion = (torch.nn.BCEWithLogitsLoss()
+                     if use_occ and occ_loss_type == 'bce' else None)
 
-    for points, labels, surface, gt_pc, surface_normals, gt_normals, _, _, occ_gt_grid in metric_logger.log_every(
+    # Sign-error threshold: points with |gt_sdf| < eps are the ones MC cares about.
+    sign_err_eps = float(getattr(args.decoder, 'sdf_sign_err_eps', 0.05))
+    # Low-res MC on a fixed subset of val shapes (opt-in).
+    mc_every       = int(getattr(args.train, 'val_mc_every', 0))       # 0 disables
+    mc_n_shapes    = int(getattr(args.train, 'val_mc_n_shapes', 8))
+    mc_resolution  = int(getattr(args.train, 'val_mc_resolution', 64))
+    mc_n_samples   = int(getattr(args.train, 'val_mc_n_samples', 2048))
+    do_mc = ('sdf' in active and mc_every > 0 and mc_n_shapes > 0
+             and epoch % mc_every == 0)
+    mc_cache = []  # list of (latent_slice, gt_surface_np) collected lazily from the val loop
+
+    # Per-point |SDF error| tail. Accumulated on CPU as float32 — ~2MB for 413x1024 points.
+    near_err_chunks = []
+
+    for points, labels, surface, gt_pc, surface_normals, gt_normals, _, _, occ_gt_grid, sdf_gt_grid in metric_logger.log_every(
             data_loader, print_freq, header):
 
         points          = points.to(device, non_blocking=True)
@@ -805,6 +1059,8 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
         gt_normals      = gt_normals.to(device, non_blocking=True)
         if use_occ:
             occ_gt_grid = occ_gt_grid.to(device, non_blocking=True)
+            if occ_is_sdf and sdf_gt_grid.numel() > 0:
+                sdf_gt_grid = sdf_gt_grid.to(device, non_blocking=True)
 
         surface_enc = torch.cat([surface, surface_normals], dim=-1) if use_normals else surface
 
@@ -830,6 +1086,20 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             metric_logger.update(loss_near=loss_near.item(),
                                  loss_surface=loss_surface.item())
 
+            # Tail of per-point |SDF error| on near queries. L1 mean averages
+            # catastrophic shapes away; p99/max expose them.
+            near_abs_err = (out_near - gt_near).abs().detach()
+            near_err_chunks.append(near_abs_err.flatten().float().cpu())
+
+            # Sign-error fraction restricted to points close to the true surface.
+            # Wrong sign here corresponds directly to MC topology defects.
+            near_band = (gt_near.abs() < sign_err_eps)
+            denom = near_band.float().sum()
+            if denom > 0:
+                sign_mismatch = ((out_near * gt_near) < 0) & near_band
+                sign_err = (sign_mismatch.float().sum() / denom).item()
+                metric_logger.update(sdf_sign_err=sign_err)
+
         if 'pc' in active:
             pc_pred = outputs['pc']
             if use_normals:
@@ -843,21 +1113,79 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             metric_logger.update(loss_chamfer=loss_chamfer.item())
 
         if 'occ' in active and use_occ and 'occ' in outputs:
-            occ_logits = outputs['occ']              # [B, 1, R, R, R]
-            occ_target = occ_gt_grid.unsqueeze(1)     # [B, 1, R, R, R]
-            loss_vx = occ_criterion(occ_logits, occ_target).item()
+            occ_out = outputs['occ']                 # [B, 1, R, R, R]
+            if occ_is_sdf:
+                sdf_target = sdf_gt_grid.unsqueeze(1)
+                p = occ_out; t = sdf_target
+                if occ_sdf_clamp is not None:
+                    p = p.clamp(-occ_sdf_clamp, occ_sdf_clamp)
+                    t = t.clamp(-occ_sdf_clamp, occ_sdf_clamp)
+                diff = p - t
+                loss_vx = (diff.abs().mean().item() if occ_loss_type == 'sdf_l1'
+                           else diff.pow(2).mean().item())
+                # IoU via sign: occupancy = (sdf <= 0)
+                with torch.no_grad():
+                    pred = (occ_out <= 0)
+                    gt   = (sdf_target <= 0)
+            else:  # 'bce'
+                occ_target = occ_gt_grid.unsqueeze(1)
+                loss_vx = occ_criterion(occ_out, occ_target).item()
+                with torch.no_grad():
+                    pred = (torch.sigmoid(occ_out) > 0.5)
+                    gt   = occ_target > 0.5
             loss_value += lambda_occ * loss_vx
             metric_logger.update(loss_occ=loss_vx)
-            # IoU: quick per-batch estimate to catch occ decoder collapse early
             with torch.no_grad():
-                pred = (torch.sigmoid(occ_logits) > 0.5)
-                gt   = occ_target > 0.5
                 inter = (pred & gt).float().sum()
                 union = (pred | gt).float().sum()
                 iou = (inter / union).item() if union > 0 else 1.0
             metric_logger.update(occ_iou=iou)
 
+        # Stash a few (latent, gt_surface) slices for the post-loop MC pass.
+        if do_mc and len(mc_cache) < mc_n_shapes and 'latent' in outputs:
+            lat = outputs['latent'].detach()
+            take = min(mc_n_shapes - len(mc_cache), lat.shape[0])
+            for i in range(take):
+                mc_cache.append((lat[i:i+1].clone(), surface[i].detach().cpu().numpy()))
+
         metric_logger.update(loss=loss_value)
+
+    # ── Tail stats on per-point |SDF error| ──────────────────────────────────
+    if near_err_chunks:
+        all_errs = torch.cat(near_err_chunks)
+        p99 = torch.quantile(all_errs, 0.99).item()
+        p_max = all_errs.max().item()
+        metric_logger.meters['loss_near_p99'] = misc.SmoothedValue(window_size=1, fmt='{value:.6f}')
+        metric_logger.meters['loss_near_max'] = misc.SmoothedValue(window_size=1, fmt='{value:.6f}')
+        metric_logger.meters['loss_near_p99'].update(p99)
+        metric_logger.meters['loss_near_max'].update(p_max)
+
+    # ── 64³ MC sanity on a fixed subset (cheap: ~1-2s) ───────────────────────
+    mc_n_failed = None
+    mc_cd_mean  = None
+    if do_mc and mc_cache:
+        from utils.geometry import query_sdf_grid, extract_mesh, sample_mesh_points, chamfer_l2sq
+        real_model = model.module if hasattr(model, 'module') else model
+        n_failed, cds = 0, []
+        for lat, gt_surf_np in mc_cache:
+            sdf_vol = query_sdf_grid(real_model, lat, mc_resolution, device)
+            mesh = extract_mesh(sdf_vol, mc_resolution)
+            if mesh is None or len(mesh.faces) == 0:
+                n_failed += 1
+                continue
+            pred_pts = sample_mesh_points(mesh, mc_n_samples)
+            gt_pts = gt_surf_np
+            if gt_pts.shape[0] > mc_n_samples:
+                idx = torch.randperm(gt_pts.shape[0])[:mc_n_samples].numpy()
+                gt_pts = gt_pts[idx]
+            cds.append(chamfer_l2sq(pred_pts, gt_pts))
+        mc_n_failed = n_failed
+        mc_cd_mean = float(sum(cds) / len(cds)) if cds else float('nan')
+        metric_logger.meters['mc_n_failed'] = misc.SmoothedValue(window_size=1, fmt='{value:.0f}')
+        metric_logger.meters['mc_cd_subset'] = misc.SmoothedValue(window_size=1, fmt='{value:.4f}')
+        metric_logger.meters['mc_n_failed'].update(float(mc_n_failed))
+        if cds:
+            metric_logger.meters['mc_cd_subset'].update(mc_cd_mean)
 
     metric_logger.synchronize_between_processes()
     print("Val stats:", metric_logger)
@@ -875,5 +1203,14 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             log_writer.add_scalar('val/loss_occ', stats['loss_occ'], epoch)
         if 'occ_iou' in stats:
             log_writer.add_scalar('val/occ_iou', stats['occ_iou'], epoch)
+        if 'sdf_sign_err' in stats:
+            log_writer.add_scalar('val/sdf_sign_err', stats['sdf_sign_err'], epoch)
+        if 'loss_near_p99' in stats:
+            log_writer.add_scalar('val/loss_near_p99', stats['loss_near_p99'], epoch)
+            log_writer.add_scalar('val/loss_near_max', stats['loss_near_max'], epoch)
+        if 'mc_n_failed' in stats:
+            log_writer.add_scalar('val/mc_n_failed', stats['mc_n_failed'], epoch)
+        if 'mc_cd_subset' in stats:
+            log_writer.add_scalar('val/mc_cd_subset', stats['mc_cd_subset'], epoch)
 
     return stats

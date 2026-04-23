@@ -43,12 +43,26 @@ N_NEAR    = 250_000   # near-surface samples (2x N_SURFACE, two jitter scales)
 OCC_RESOLUTIONS = [64, 128]  # occupancy grid resolutions to precompute
 
 
-def _compute_occ_grid(vw, fw, resolution):
-    """Compute binary occupancy grid by querying signed distance on a regular grid."""
+def _compute_occ_and_sdf_grid(vw, fw, resolution):
+    """Compute binary occupancy grid and float SDF grid by querying signed distance
+    on a regular grid against the watertight mesh.
+
+    Returns:
+        occ: [R, R, R] uint8, (sdf <= 0)
+        sdf: [R, R, R] float32, signed distance from mesh
+    """
     lin = np.linspace(-1.0, 1.0, resolution, dtype=np.float32)
     grid = np.stack(np.meshgrid(lin, lin, lin, indexing='ij'), axis=-1).reshape(-1, 3)
     sdf, _, _ = pcu.signed_distance_to_mesh(grid, vw, fw)
-    return (sdf <= 0).astype(np.uint8).reshape(resolution, resolution, resolution)
+    sdf = sdf.astype(np.float32).reshape(resolution, resolution, resolution)
+    occ = (sdf <= 0).astype(np.uint8)
+    return occ, sdf
+
+
+def _compute_occ_grid(vw, fw, resolution):
+    """Backward-compat wrapper: return occupancy grid only."""
+    occ, _ = _compute_occ_and_sdf_grid(vw, fw, resolution)
+    return occ
 
 
 def process_one(mesh_path: str, save_path: str) -> bool:
@@ -86,10 +100,12 @@ def process_one(mesh_path: str, save_path: str) -> bool:
         vol_sdf,  _, _ = pcu.signed_distance_to_mesh(vol_points,  vw, fw)
         near_sdf, _, _ = pcu.signed_distance_to_mesh(near_points, vw, fw)
 
-        # Occupancy grids — query SDF on regular grids and threshold
-        occ_grids = {}
+        # Occupancy + SDF grids — query mesh SDF once, keep both binary and float
+        grid_arrays = {}
         for res in OCC_RESOLUTIONS:
-            occ_grids[f'occ_grid_{res}'] = _compute_occ_grid(vw, fw, res)
+            occ, sdf_g = _compute_occ_and_sdf_grid(vw, fw, res)
+            grid_arrays[f'occ_grid_{res}'] = occ
+            grid_arrays[f'sdf_grid_{res}'] = sdf_g
 
         os.makedirs(os.path.dirname(save_path), exist_ok=True)
         np.savez(save_path,
@@ -99,7 +115,7 @@ def process_one(mesh_path: str, save_path: str) -> bool:
                  near_sdf=near_sdf.astype(np.float32),
                  surface_points=surface_points.astype(np.float32),
                  surface_normals=surface_normals,
-                 **occ_grids)
+                 **grid_arrays)
         return True
     except Exception:
         print(f"[WARN] Failed: {mesh_path}")
@@ -108,11 +124,20 @@ def process_one(mesh_path: str, save_path: str) -> bool:
 
 
 def patch_occ_one(args_tuple) -> str:
-    """Add occupancy grids to an existing NPZ by recomputing from the original mesh."""
-    npz_path, mesh_path, resolutions, force = args_tuple
+    """Add occupancy and/or SDF grids to an existing NPZ by recomputing from the mesh.
+
+    args_tuple = (npz_path, mesh_path, resolutions, force, want_occ, want_sdf)
+    """
+    npz_path, mesh_path, resolutions, force, want_occ, want_sdf = args_tuple
     try:
         with np.load(npz_path) as d:
-            needed = resolutions if force else [r for r in resolutions if f'occ_grid_{r}' not in d.files]
+            existing = set(d.files)
+            needed = []
+            for r in resolutions:
+                miss_occ = want_occ and (force or f'occ_grid_{r}' not in existing)
+                miss_sdf = want_sdf and (force or f'sdf_grid_{r}' not in existing)
+                if miss_occ or miss_sdf:
+                    needed.append((r, miss_occ, miss_sdf))
             if not needed:
                 return None
             arrays = {k: d[k] for k in d.files}
@@ -125,11 +150,18 @@ def patch_occ_one(args_tuple) -> str:
         scale = (1.0 / np.abs(vw).max()) * 0.9
         vw = (vw * scale).astype(np.float32)
 
-        for res in needed:
-            arrays[f'occ_grid_{res}'] = _compute_occ_grid(vw, fw, res)
+        touched = []
+        for res, miss_occ, miss_sdf in needed:
+            occ, sdf_g = _compute_occ_and_sdf_grid(vw, fw, res)
+            if miss_occ:
+                arrays[f'occ_grid_{res}'] = occ
+                touched.append(f'occ_{res}')
+            if miss_sdf:
+                arrays[f'sdf_grid_{res}'] = sdf_g
+                touched.append(f'sdf_{res}')
 
         np.savez(npz_path, **arrays)
-        return f'{Path(npz_path).stem}: patched {needed}'
+        return f'{Path(npz_path).stem}: patched {touched}'
     except Exception:
         print(f"[WARN] Failed patching: {npz_path}")
         traceback.print_exc()
@@ -157,10 +189,12 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--patch_occ", action="store_true",
                         help="Only add occ grids to existing NPZ files (requires --shapenet_root)")
+    parser.add_argument("--patch_sdf", action="store_true",
+                        help="Only add sdf grids to existing NPZ files (requires --shapenet_root)")
     parser.add_argument("--force", action="store_true",
-                        help="Recompute occ grids even if they already exist")
+                        help="Recompute grids even if they already exist")
     parser.add_argument("--occ_resolutions", type=int, nargs='+', default=OCC_RESOLUTIONS,
-                        help=f"Occ grid resolutions (default: {OCC_RESOLUTIONS})")
+                        help=f"Grid resolutions for occ/sdf patching (default: {OCC_RESOLUTIONS})")
     args = parser.parse_args()
 
     random.seed(args.seed)
@@ -169,17 +203,23 @@ def main():
     models = find_models(args.shapenet_root, args.category)
     print(f"Found {len(models)} models for category {args.category}")
 
-    if args.patch_occ:
+    if args.patch_occ or args.patch_sdf:
+        want_occ = bool(args.patch_occ)
+        want_sdf = bool(args.patch_sdf)
         out_root = Path(args.output_dir) / args.category
         tasks = []
         for mid, mesh_path in models:
             npz_path = str(out_root / mid) + '.npz'
             if os.path.exists(npz_path):
-                tasks.append((npz_path, mesh_path, args.occ_resolutions, args.force))
-        print(f"Patching {len(tasks)} NPZ files with occ grids at resolutions {args.occ_resolutions}")
+                tasks.append((npz_path, mesh_path, args.occ_resolutions,
+                              args.force, want_occ, want_sdf))
+        kinds = [k for k, ok in [('occ', want_occ), ('sdf', want_sdf)] if ok]
+        print(f"Patching {len(tasks)} NPZ files with {'+'.join(kinds)} grids at "
+              f"resolutions {args.occ_resolutions}")
         with ProcessPoolExecutor(max_workers=args.num_workers) as ex:
             patched = 0
-            for result in tqdm(ex.map(patch_occ_one, tasks), total=len(tasks), desc="Patching occ"):
+            desc = f"Patching {'+'.join(kinds)}"
+            for result in tqdm(ex.map(patch_occ_one, tasks), total=len(tasks), desc=desc):
                 if result:
                     patched += 1
         print(f"Patched {patched}/{len(tasks)} files")

@@ -74,6 +74,11 @@ def main():
 
     active = set(cfg.decoder.active)
     use_normals = cfg.model.use_normals
+    # When the occ decoder was trained with SDF-valued targets, its channel IS an SDF —
+    # classify via sign, not sigmoid.
+    # sdf_l1 and sdf_l2 both reinterpret the occ channel as a signed distance,
+    # so occupancy classification is sign-based (not sigmoid).
+    occ_loss_type = getattr(cfg.decoder, 'occ_loss_type', 'bce')
 
     has_pc  = hasattr(model, 'pc_decoder')  and model.pc_decoder  is not None
     has_occ = hasattr(model, 'occ_decoder') and model.occ_decoder is not None
@@ -137,9 +142,12 @@ def main():
                 pc_chamfer_vals.append(chamfer_l2sq(pred_pts, gt_pc))
 
             if eval_occ and occ_gt.numel() > 0:
-                occ_logits = model.occ_decoder(latent)                # [1,1,R,R,R]
-                occ_pred   = (torch.sigmoid(occ_logits) > cli.occ_threshold) \
-                    .squeeze().cpu().numpy().astype(bool)
+                occ_out  = model.occ_decoder(latent)                  # [1,1,R,R,R]
+                if occ_loss_type in ('sdf_l1', 'sdf_l2'):
+                    occ_pred = (occ_out <= 0).squeeze().cpu().numpy().astype(bool)
+                else:
+                    occ_pred = (torch.sigmoid(occ_out) > cli.occ_threshold) \
+                        .squeeze().cpu().numpy().astype(bool)
                 occ_iou_vals.append(_iou(
                     occ_pred, occ_gt.squeeze().numpy().astype(bool)))
 

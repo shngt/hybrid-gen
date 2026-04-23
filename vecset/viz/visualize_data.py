@@ -78,7 +78,7 @@ def _occ_slices(ax_xy, ax_xz, ax_yz, occ_grid):
 # ---------------------------------------------------------------------------
 
 def visualize(sample, save_path=None, shape_id=''):
-    points, sdf, surface, gt_pc, surface_normals, gt_normals, label, npz_path, occ_grid_t = sample
+    points, sdf, surface, gt_pc, surface_normals, gt_normals, label, npz_path, occ_grid_t, *_ = sample
 
     pts_np   = points.numpy()           # [N, 3]
     sdf_np   = sdf.numpy()              # [N]

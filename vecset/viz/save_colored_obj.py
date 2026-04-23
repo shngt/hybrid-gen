@@ -104,7 +104,7 @@ def depth_rgb(xyz, axis=2):
 # ---------------------------------------------------------------------------
 
 def save_all(sample, out_dir, shape_id=''):
-    points, sdf, surface, gt_pc, surface_normals, gt_normals, label, npz_path, occ_grid_t = sample
+    points, sdf, surface, gt_pc, surface_normals, gt_normals, label, npz_path, occ_grid_t, *_ = sample
 
     pts_np   = points.numpy()
     sdf_np   = sdf.numpy()

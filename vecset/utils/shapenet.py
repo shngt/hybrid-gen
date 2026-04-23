@@ -35,6 +35,7 @@ class ShapeNet(data.Dataset):
         self.augment = augment
         self.occ_resolution = occ_resolution
         self.occ_key = f'occ_grid_{occ_resolution}' if occ_resolution > 0 else None
+        self.sdf_grid_key = f'sdf_grid_{occ_resolution}' if occ_resolution > 0 else None
 
         if csv_path is None:
             csv_path = os.path.join(dataset_folder, f'shapenet_{split}.csv')
@@ -69,6 +70,7 @@ class ShapeNet(data.Dataset):
             surface          = d['surface_points']
             surface_normals  = d['surface_normals']
             occ_grid         = d[self.occ_key] if self.occ_key and self.occ_key in d.files else None
+            sdf_grid         = d[self.sdf_grid_key] if self.sdf_grid_key and self.sdf_grid_key in d.files else None
 
         rng = np.random.default_rng()
         if self.surface_sampling:
@@ -189,5 +191,6 @@ class ShapeNet(data.Dataset):
         #     # Perm + flip are exact; the small random rotation is not applied to the grid.
 
         occ_grid_t = torch.from_numpy(occ_grid).float() if occ_grid is not None else torch.empty(0)
+        sdf_grid_t = torch.from_numpy(sdf_grid).float() if sdf_grid is not None else torch.empty(0)
 
-        return points, sdf, surface, gt_pc, surface_normals, gt_normals, label, npz_path, occ_grid_t
+        return points, sdf, surface, gt_pc, surface_normals, gt_normals, label, npz_path, occ_grid_t, sdf_grid_t

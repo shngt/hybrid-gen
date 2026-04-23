@@ -83,6 +83,9 @@ def main():
 
     use_normals = cfg.model.use_normals
     n_eval = min(len(dataset), cli.max_shapes) if cli.max_shapes else len(dataset)
+    # If the decoder was trained with SDF-valued occ (occ_loss_type='sdf_l1' or 'sdf_l2'),
+    # its channel IS an SDF — classify occupancy via sign, not sigmoid.
+    occ_loss_type = getattr(cfg.decoder, 'occ_loss_type', 'bce')
 
     iou_vals = []
     for i, batch in enumerate(tqdm(loader, total=n_eval)):
@@ -98,8 +101,11 @@ def main():
 
         with torch.no_grad():
             latent   = model_encode(model, surface, surface_normals, use_normals)
-            occ_logits = model.occ_decoder(latent)   # [1, 1, R, R, R]
-            occ_pred   = (torch.sigmoid(occ_logits) > cli.threshold).squeeze().cpu().numpy().astype(bool)
+            occ_out  = model.occ_decoder(latent)   # [1, 1, R, R, R]
+            if occ_loss_type in ('sdf_l1', 'sdf_l2'):
+                occ_pred = (occ_out <= 0).squeeze().cpu().numpy().astype(bool)
+            else:
+                occ_pred = (torch.sigmoid(occ_out) > cli.threshold).squeeze().cpu().numpy().astype(bool)
 
         occ_gt_np = occ_gt.squeeze().numpy().astype(bool)
         iou_vals.append(iou(occ_pred, occ_gt_np))

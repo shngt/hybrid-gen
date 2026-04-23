@@ -319,6 +319,30 @@ def save_model(args, epoch, model, model_without_ddp, optimizer, loss_scaler):
         client_state = {'epoch': epoch}
         model.save_checkpoint(save_dir=args.output_dir, tag="checkpoint-%s" % epoch_name, client_state=client_state)
 
+def save_best_model(args, epoch, model, model_without_ddp, optimizer, loss_scaler,
+                    tag: str, score: float):
+    """Save a best-of-metric checkpoint to checkpoint-best-{tag}.pth.
+
+    Records the epoch and score in the checkpoint dict so evaluators can tell
+    which training epoch produced the best metric.
+    """
+    output_dir = Path(args.output_dir)
+    path = output_dir / f'checkpoint-best-{tag}.pth'
+    opt_state = ([opt.state_dict() for opt in optimizer]
+                 if isinstance(optimizer, (list, tuple)) else optimizer.state_dict())
+    opt_key = 'optimizer_list' if isinstance(optimizer, (list, tuple)) else 'optimizer'
+    to_save = {
+        'model': model_without_ddp.state_dict(),
+        opt_key: opt_state,
+        'epoch': epoch,
+        'scaler': loss_scaler.state_dict() if loss_scaler is not None else None,
+        'args': args,
+        'best_tag': tag,
+        'best_score': float(score),
+    }
+    save_on_master(to_save, path)
+
+
 def save_models(args, epoch, models, models_without_ddp, optimizer, loss_scaler):
     output_dir = Path(args.output_dir)
     epoch_name = str(epoch)
