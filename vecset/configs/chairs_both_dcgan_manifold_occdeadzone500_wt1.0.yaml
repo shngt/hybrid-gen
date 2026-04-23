@@ -1,0 +1,77 @@
+model:
+  arch: pointnet_deepsdf
+  use_normals: true
+  point_cloud_size: 8192
+  latent_dim: 256
+  enc_dims: [64, 128, 1024]
+  enc_fc_dim: 512
+  sdf_hidden_dim: 512
+  n_sdf_layers: 8
+  sdf_dropout: 0.2
+  sdf_skip_layer: 4
+  pc_hidden_dim: 256
+
+decoder:
+  active: [sdf, pc, occ]
+  use_eikonal: false
+  sdf_clamp: 0.1
+
+  # Cross (PC↔SDF) consistency from ep 500 onwards
+  use_consistency: true
+  consistency_start_epoch: 500
+  consistency_ramp_epochs: 0
+  lambda_consistency: 1.0
+  lambda_normal: 0.1
+  bidirectional_consistency: true
+  lambda_pc: 1.0
+  lambda_normal_pc: 0.1
+  num_pc_points: 8192
+  gt_pc_size: 8192
+
+  voxel_resolution: 64
+  voxel_base_channels: 64
+  occ_decoder_type: dcgan
+  lambda_occ: 1.0
+
+  # SDF-Occ dead-zone consistency from ep 500. Mask gates loss to voxels where
+  # |sdf_pred| > cell_width so noisy near-surface occ labels cannot pull the
+  # zero-level-set inward. This is the stable SDF-Occ cons variant — margin at
+  # aligned coords collapses interior volume at λ=1.0.
+  sdf_occ_consistency_type: deadzone
+  sdf_occ_consistency_start_epoch: 500
+  sdf_occ_consistency_weight: 1.0
+  sdf_occ_deadzone_n_samples: 4096
+  sdf_occ_deadzone_sharpness: 20.0
+  sdf_occ_deadzone_cell_mult: 1.0    # dead zone = 1 * (2/R) ≈ 0.0313 at R=64
+  sdf_occ_deadzone_margin_mult: 2.0  # hinge pushes |sdf_pred| past 2 * cell_width
+
+  # Manifold consistency: re-apply active cons losses (cross + sdf-occ deadzone)
+  # to synthetic latents built from intra-batch convex interpolation +
+  # z+noise. Gated by consistency_start_epoch.
+  use_manifold_consistency: true
+  manifold_consistency_weight: 0.5
+  manifold_interp_enabled: true
+  manifold_noise_enabled: true
+  manifold_noise_std: 0.1
+  manifold_noise_std_mode: fraction
+
+train:
+  epochs: 1000
+  batch_size: 16
+  accum_iter: 4
+
+optimizer:
+  blr: 5.0e-4
+  weight_decay: 1.0e-4
+
+data:
+  folder: /mnt/LIVELAB_NAS/shashank/3d_joint_rep/data/shapenet_npz
+  augment: false
+
+output_dir: output/ae/chairs_both_dcgan_manifold_occdeadzone500_wt1.0
+log_dir: output/ae/chairs_both_dcgan_manifold_occdeadzone500_wt1.0
+
+# Warm-start from chairs_both_dcgan — identical config through epoch 500
+# (no cons losses active until 500). Resuming sets start_epoch=501, so
+# cross-cons, SDF-Occ deadzone, and manifold cons all activate at ep 501.
+resume: output/ae/chairs_both_dcgan/checkpoint-500.pth

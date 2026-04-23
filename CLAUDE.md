@@ -26,6 +26,7 @@ pip install -e .                     # editable install (needed once, enables im
 | `configs/base.yaml` | Default hyperparameters |
 | `utils/geometry.py` | Shared geometry: SDF grid, marching cubes, Chamfer distance |
 | `eval/evaluate_mesh.py` | SDF eval via marching cubes + Chamfer; PC eval direct |
+| `eval/diagnose_sdf_failures.py` | Per-shape SDF diagnosis: neg_frac, bbox_diag, CD across runs |
 | `models/rectified_flow.py` | Rectified flow for latent generation |
 | `train_flow.py` / `sample_flow.py` / `cache_latents.py` | Flow pipeline |
 
@@ -80,6 +81,7 @@ Consistency variants:
 
 Key findings:
 - **Non-overlapping schedule (100→500 occ-chamfer, then 500+ cross) matches the best cross-cons-only SDF (9.24 vs 9.29)** and gives competitive PC quality (3.00). Running SDF↔Occ *before* SDF↔PC kicks in avoids the interference we see when both losses act simultaneously.
+- **All simultaneous SDF-occ consistency variants cause mesh contraction.** Diagnosed via `eval/diagnose_sdf_failures.py` at res=64: margin, deadzone+margin, and deadzone+nomargin all reduce neg_frac from 0.065 (baseline) to ~0.049 and bbox_diag from 2.37 to ~1.97, with 1–4 shapes producing no mesh. The dead zone does not help — the contracting gradient comes from voxels outside it. Chamfer-type cons does not contract (neg_frac/bbox_diag near baseline) but causes surface distortion instead. The non-overlapping schedule avoids contraction entirely.
 - Margin SDF↔Occ (13.06) is gentler than overlapping chamfer SDF↔Occ (15.17) but still worse than cross-cons-only.
 - `sdf_occ_margin_detach_sdf=true` does **not** isolate SDF quality (13.10 ≈ 13.06 no-detach). Detaching `sdf_pred` stops the gradient through the SDF decoder weights but not through the **shared encoder**: the loss depends on `occ_logits = occ_decoder(latent)`, so the encoder still receives an update that changes what the SDF decoder reads downstream. True isolation requires also detaching `latent` before the occ forward (or passing a frozen-encoder copy).
 - Chamfer SDF↔Occ at λ=0.1 (81.88) is **worse** than at λ=1.0 (15.17) — a small weight appears to destabilise SDF rather than softening the constraint; 2/413 meshes failed to form. Do not treat SDF↔Occ chamfer as a "smaller-is-safer" knob.
@@ -87,10 +89,17 @@ Key findings:
 
 Configs: `chairs_both_dcgan`, `chairs_both_dcgan_cons500{,_wt0.5,_xonly,_wt0.5_xonly,_occcons500_wt{1.0,0.1},_occmargin500_wt1.0,_occmargindetach500_wt1.0}`, `chairs_both_dcgan_occcons100to500_then_cons500_wt1.0`.
 
-## Code notes (2026-04-15)
-- `engines/engine_ae.py` now dispatches on `decoder.sdf_occ_consistency_type` (`chamfer` | `margin`). Margin loss is `sdf_occ_margin_consistency` — hinge-on-sign with soft tanh target (sharpness ~20), boundary-biased multinomial voxel sampling. Controlled by `sdf_occ_margin{,_n_samples,_sharpness,_detach_sdf}`.
-- `decoder.sdf_occ_consistency_end_epoch` added (exclusive upper bound on the activation window) to support non-overlapping schedules like Exp 3.
-- Model `forward()` in both `pointnet_ae.py` and `autoencoder.py` now takes an `active` kwarg (set of `{'sdf','pc','occ'}`); inactive decoders are skipped entirely (no forward, no activations). The engine passes `active` at every call site. Used to build the occ-only baseline without OOM. `active=None` (default) preserves prior behaviour — running all decoders — so `infer.py` and other callers are unaffected.
+### Occ-as-SDF runs (binary occ replaced by dense SDF supervision on the occ decoder)
+`chairs_both_dcgan_occsdfl1` (L1) and `chairs_both_dcgan_occsdfl2` (L2) train the DCGAN occ decoder channel as a second SDF predictor supervised on `sdf_grid_64`, with no cross-cons. Complete to ep999, serve as no-cons baselines. `chairs_both_dcgan_occsdfl1_cons500` / `_occsdfl2_cons500` resume from their ep500 checkpoints and add L2 SDF-SDF consistency (`sdf_occ_consistency_type: l2`) for ep500–999. `chairs_both_dcgan_occcons500_only` resumes from `chairs_both_dcgan/checkpoint-500.pth` and applies chamfer SDF↔Occ consistency only (no cross-cons) — isolates the occ-sdf consistency effect.
+
+### Manifold consistency runs (in progress)
+`chairs_both_dcgan_manifold` and `chairs_both_dcgan_manifold_occdeadzone500_wt1.0` — manifold-interpolation consistency variant. Both in progress; `_manifold_occdeadzone500_wt1.0` has per-epoch evals at ep500–900, ep999 eval pending.
+
+## Code notes (2026-04-22)
+- `engines/engine_ae.py` dispatches on `decoder.sdf_occ_consistency_type`: `chamfer` (surface-face Chamfer+normal), `margin` (hinge-on-sign), `deadzone` (margin with dead zone near boundary), `l2` (direct L2 between two SDF outputs — requires `occ_loss_type: sdf_l1/sdf_l2`). Margin/deadzone controlled by `sdf_occ_margin{,_n_samples,_sharpness,_detach_sdf}`.
+- `decoder.sdf_occ_consistency_end_epoch` (exclusive upper bound) supports non-overlapping schedules.
+- `occ_loss_type: sdf_l1 | sdf_l2` reinterprets the DCGAN occ decoder output as a dense SDF, supervised on `sdf_grid_64`. Used in `occsdfl1`/`occsdfl2` runs.
+- Model `forward()` in both `pointnet_ae.py` and `autoencoder.py` takes an `active` kwarg (set of `{'sdf','pc','occ'}`); inactive decoders are skipped. `active=None` preserves prior behaviour.
 
 ## Monitoring
 ```bash
