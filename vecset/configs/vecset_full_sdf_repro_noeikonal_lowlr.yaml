@@ -1,0 +1,28 @@
+# Same as vecset_full_sdf_repro_noeikonal but:
+#   blr: 1e-4 -> 2e-5 (lr too high without eikonal stabilizing gradients)
+#   warmup_epochs: 40 -> 5
+#   weight_decay: 0.01 -> 0.05
+model:
+  arch: point_vec1024x16_dim1024_depth24_nb
+  point_cloud_size: 8192
+  use_checkpoint: true
+  use_normals: false
+decoder:
+  mode: sdf
+  use_eikonal: false
+  sdf_clamp: null
+  use_consistency: false
+  gt_pc_size: 8192
+train:
+  epochs: 800
+  warmup_epochs: 5
+  batch_size: 8
+  accum_iter: 8
+optimizer:
+  blr: 2.0e-5
+  weight_decay: 0.05
+data:
+  folder: /scratch/09030/shngt/3d_joint_rep/data/shapenet_npz
+  augment: false
+output_dir: output/ae/vecset_full_sdf_repro_noeikonal_lowlr
+log_dir: output/ae/vecset_full_sdf_repro_noeikonal_lowlr

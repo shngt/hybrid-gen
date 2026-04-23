@@ -1,0 +1,26 @@
+# Same as vecset_full_sdf_ld32_flashattn but lowered-lr / higher-wd / shorter warmup
+# to test whether the 0.235 stall is LR-driven rather than attention-backend driven.
+# LAUNCH WITH:  VECSET_ATTN_BACKEND=flash_attn python train.py <this>
+model:
+  arch: point_vec1024x32_dim1024_depth24_nb
+  point_cloud_size: 8192
+  use_checkpoint: true
+  use_normals: false
+decoder:
+  active: [sdf]
+  use_eikonal: true
+  use_consistency: false
+  gt_pc_size: 8192
+train:
+  epochs: 800
+  warmup_epochs: 5
+  batch_size: 8
+  accum_iter: 8
+optimizer:
+  blr: 2.0e-5
+  weight_decay: 0.05
+data:
+  folder: /scratch/09030/shngt/3d_joint_rep/data/shapenet_npz
+  augment: false
+output_dir: output/ae/vecset_full_sdf_ld32_flashattn_lowlr
+log_dir: output/ae/vecset_full_sdf_ld32_flashattn_lowlr

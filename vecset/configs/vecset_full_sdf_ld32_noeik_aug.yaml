@@ -1,0 +1,29 @@
+# Phase 3 diagnostic — eikonal off + augmentation on.
+# Changes vs sdf_ld32_repro: decoder.use_eikonal=false, data.augment=true.
+# Tests whether rotational/reflectional augmentation alone (with eikonal off)
+# gives the same stability as Biao's setup. If stable, augmentation contributes
+# independently; if not, augmentation is not a significant factor.
+model:
+  arch: point_vec1024x32_dim1024_depth24_nb
+  point_cloud_size: 8192
+  use_checkpoint: true
+  use_normals: false
+decoder:
+  active: [sdf]
+  use_eikonal: false
+  use_consistency: false
+  gt_pc_size: 8192
+train:
+  epochs: 800
+  warmup_epochs: 40
+  batch_size: 8
+  accum_iter: 8
+  save_every: 1
+optimizer:
+  blr: 1.0e-4
+  weight_decay: 0.01
+data:
+  folder: /scratch/09030/shngt/3d_joint_rep/data/shapenet_npz
+  augment: true
+output_dir: output/ae/vecset_full_sdf_ld32_noeik_aug
+log_dir: output/ae/vecset_full_sdf_ld32_noeik_aug

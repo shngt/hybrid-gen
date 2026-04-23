@@ -11,8 +11,15 @@ from einops import rearrange, repeat
 from torch_cluster import fps
 
 import math
+import os
 
-# flash_attn replaced with torch SDPA
+# Attention backend: 'sdpa_math' (default, supports full eikonal double-backward)
+# or 'flash_attn' (matches Biao's original; silently skips double-backward through
+# attention — regularizes only params upstream of attention on the query path).
+# Selected via env var VECSET_ATTN_BACKEND.
+_ATTN_BACKEND = os.environ.get('VECSET_ATTN_BACKEND', 'sdpa_math')
+assert _ATTN_BACKEND in ('sdpa_math', 'flash_attn'), \
+    f'VECSET_ATTN_BACKEND must be sdpa_math or flash_attn, got {_ATTN_BACKEND}'
 
 def exists(val):
     return val is not None
@@ -72,10 +79,17 @@ class Attention(nn.Module):
         k = rearrange(k, 'b n h d -> b h n d')
         v = rearrange(v, 'b n h d -> b h n d')
 
-        # Only the math backend supports create_graph=True needed for eikonal loss.
-        # Flash and mem-efficient backends do not implement higher-order gradients.
-        with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
-            out = F.scaled_dot_product_attention(q.bfloat16(), k.bfloat16(), v.bfloat16())
+        if _ATTN_BACKEND == 'flash_attn':
+            from flash_attn import flash_attn_func
+            q_ = q.transpose(1, 2).contiguous().bfloat16()
+            k_ = k.transpose(1, 2).contiguous().bfloat16()
+            v_ = v.transpose(1, 2).contiguous().bfloat16()
+            out = flash_attn_func(q_, k_, v_).transpose(1, 2).contiguous()
+        else:
+            # Math backend supports create_graph=True needed for eikonal loss.
+            # Flash and mem-efficient SDPA do not implement higher-order gradients.
+            with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
+                out = F.scaled_dot_product_attention(q.bfloat16(), k.bfloat16(), v.bfloat16())
         out = out.to(x.dtype)
 
         return self.to_out(rearrange(out, 'b h n d -> b n (h d)'))

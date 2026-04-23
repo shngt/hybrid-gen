@@ -1,0 +1,26 @@
+# Phase 3 diagnostic — swap attention backend to flash_attn (matches Biao's original).
+# All other knobs identical to sdf_ld32_repro (warmup=40, wd=0.01, blr=1e-4).
+# LAUNCH WITH:  VECSET_ATTN_BACKEND=flash_attn python train.py <this>
+model:
+  arch: point_vec1024x32_dim1024_depth24_nb
+  point_cloud_size: 8192
+  use_checkpoint: true
+  use_normals: false
+decoder:
+  active: [sdf]
+  use_eikonal: true
+  use_consistency: false
+  gt_pc_size: 8192
+train:
+  epochs: 800
+  warmup_epochs: 40
+  batch_size: 8
+  accum_iter: 8
+optimizer:
+  blr: 1.0e-4
+  weight_decay: 0.01
+data:
+  folder: /scratch/09030/shngt/3d_joint_rep/data/shapenet_npz
+  augment: false
+output_dir: output/ae/vecset_full_sdf_ld32_flashattn
+log_dir: output/ae/vecset_full_sdf_ld32_flashattn
