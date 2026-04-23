@@ -18,8 +18,12 @@ extensions/
 
 # Training orchestration logs (machine-specific)
 *.out
+*.err
 *.swp
 *.swo
+logs/
+vecset/slurm_outs/
+vecset/slurm_errs/
 
 # Shell scripts (machine-specific launch scripts)
 vecset/run_*.sh

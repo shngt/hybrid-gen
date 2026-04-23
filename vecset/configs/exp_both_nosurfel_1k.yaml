@@ -28,7 +28,6 @@ optimizer:
   weight_decay: 1.0e-4
 
 data:
-  folder: /mnt/LIVELAB_NAS/shashank/3d_joint_rep/data/shapenet_npz
   augment: false
 
 output_dir: output/ae/exp_both_nosurfel_1k
