@@ -408,6 +408,10 @@ class PointNetAutoEncoder(nn.Module):
         if occ_decoder_type == 'dcgan_gn':
             self.occ_decoder = OccGridDecoderDCGAN_GN(
                 latent_dim=latent_dim, base_channels=voxel_base_channels)
+        elif occ_decoder_type == 'flexible':
+            self.occ_decoder = OccupancyDecoder3D(
+                latent_dim=latent_dim, resolution=voxel_resolution,
+                base_channels=voxel_base_channels)
         else:
             self.occ_decoder = OccGridDecoderDCGAN(
                 latent_dim=latent_dim, base_channels=voxel_base_channels

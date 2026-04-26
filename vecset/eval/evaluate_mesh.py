@@ -1,4 +1,6 @@
-"""Mesh-based evaluation for SDF autoencoder.
+"""DEPRECATED — use eval/evaluate.py which covers SDF, PC, and Occ in one pass.
+
+Mesh-based evaluation for SDF autoencoder.
 
 Pipeline per shape:
   1. Encode surface point cloud → latent
@@ -15,6 +17,7 @@ Usage:
 """
 
 import argparse
+import re
 import sys
 import json
 from pathlib import Path
@@ -46,8 +49,21 @@ def main():
     device = torch.device(cfg.device)
 
     # ── Model ─────────────────────────────────────────────────────────────────
-    if not cfg.resume:
-        print("[ERROR] --resume / resume= must point to a checkpoint"); sys.exit(1)
+    # Prefer the latest numbered checkpoint in output_dir over the resume field,
+    # so evaluating a finished run doesn't accidentally load its starting checkpoint.
+    def _find_checkpoint(output_dir, resume):
+        numbered = []
+        for p in Path(output_dir).glob('checkpoint-*.pth'):
+            m = re.search(r'checkpoint-(\d+)\.pth$', p.name)
+            if m:
+                numbered.append((int(m.group(1)), str(p)))
+        if numbered:
+            return max(numbered)[1]
+        if resume:
+            return resume
+        print("[ERROR] No checkpoint found in output_dir and resume is not set"); sys.exit(1)
+
+    ckpt_path = _find_checkpoint(cfg.output_dir, getattr(cfg, 'resume', None))
 
     # Fix legacy arch name
     if cfg.model.arch == 'pointnet_deepsdf_256':
@@ -56,8 +72,8 @@ def main():
 
     model = build_model(cfg, device)
     model.eval()
-    load_checkpoint(model, cfg.resume)
-    print(f"Loaded checkpoint: {cfg.resume}")
+    load_checkpoint(model, ckpt_path)
+    print(f"Loaded checkpoint: {ckpt_path}")
 
     # ── Dataset ───────────────────────────────────────────────────────────────
     dataset = ShapeNet(
@@ -141,7 +157,7 @@ def main():
             'resolution':   cli.resolution,
             'n_points':     cli.n_points,
             'split':        cli.split,
-            'checkpoint':   str(cfg.resume),
+            'checkpoint':   ckpt_path,
         }
         print(json.dumps(results, indent=2))
         out_path = Path(cfg.output_dir) / f'eval_{suffix}_{cli.split}.json'
