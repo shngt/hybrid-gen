@@ -59,18 +59,31 @@ def main():
     cfg = load_config(cli.config, cli.overrides if cli.overrides else None)
     device = torch.device(cfg.device)
 
-    if not cfg.resume:
-        print('[ERROR] resume= must point to a checkpoint'); sys.exit(1)
-
     if cfg.model.arch == 'pointnet_deepsdf_256':
         from omegaconf import OmegaConf
         OmegaConf.update(cfg, 'model.arch', 'pointnet_deepsdf')
 
+    # Checkpoint resolution priority:
+    #   1. Explicit resume= override on the CLI
+    #   2. output_dir/checkpoint-999.pth (final trained result — avoids using the
+    #      config's resume= which for resumed runs points to the *starting* checkpoint)
+    #   3. cfg.resume as written in the config file
+    explicit_resume = next((o for o in (cli.overrides or []) if o.startswith('resume=')), None)
+    if explicit_resume:
+        ckpt_path = explicit_resume.split('=', 1)[1]
+    elif cfg.output_dir and (Path(cfg.output_dir) / 'checkpoint-999.pth').exists():
+        ckpt_path = str(Path(cfg.output_dir) / 'checkpoint-999.pth')
+    elif cfg.resume:
+        ckpt_path = cfg.resume
+    else:
+        print('[ERROR] No checkpoint found: pass resume=<path> or ensure output_dir/checkpoint-999.pth exists')
+        sys.exit(1)
+
     # ── Model ─────────────────────────────────────────────────────────────────
     model = build_model(cfg, device)
     model.eval()
-    load_checkpoint(model, cfg.resume)
-    print(f'Loaded checkpoint: {cfg.resume}')
+    load_checkpoint(model, ckpt_path)
+    print(f'Loaded checkpoint: {ckpt_path}')
 
     active = set(cfg.decoder.active)
     use_normals = cfg.model.use_normals
@@ -167,7 +180,7 @@ def main():
     # Derive epoch suffix from checkpoint filename: checkpoint-500.pth → _ep500.
     # checkpoint-999.pth keeps no suffix so existing downstream code is unaffected.
     import re as _re
-    _ckpt_stem = Path(cfg.resume).stem  # e.g. "checkpoint-500"
+    _ckpt_stem = Path(ckpt_path).stem  # e.g. "checkpoint-500"
     _m = _re.search(r'checkpoint-(\d+)$', _ckpt_stem)
     _ep = int(_m.group(1)) if _m else None
     _ep_suffix = f'_ep{_ep}' if (_ep is not None and _ep != 999) else ''
@@ -192,7 +205,7 @@ def main():
             'n_points':       cli.n_points,
             'split':          cli.split,
             'epoch':          _ep,
-            'checkpoint':     str(cfg.resume),
+            'checkpoint':     str(ckpt_path),
         })
 
     if eval_pc and pc_chamfer_vals:
@@ -207,7 +220,7 @@ def main():
             'n_points':       cli.n_points,
             'split':          cli.split,
             'epoch':          _ep,
-            'checkpoint':     str(cfg.resume),
+            'checkpoint':     str(ckpt_path),
         })
 
     if eval_occ and occ_iou_vals:
@@ -221,7 +234,7 @@ def main():
             'resolution': cli.occ_resolution,
             'split':      cli.split,
             'epoch':      _ep,
-            'checkpoint': str(cfg.resume),
+            'checkpoint': str(ckpt_path),
         })
 
 

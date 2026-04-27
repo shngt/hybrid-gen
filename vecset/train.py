@@ -28,7 +28,7 @@ import models as model_registry
 from engines.engine_ae import train_one_epoch, val_one_epoch
 
 
-def main(cfg):
+def main(cfg, epoch_callback=None):
     misc.init_distributed_mode(cfg)
 
     print('job dir:', os.path.dirname(os.path.realpath(__file__)))
@@ -259,6 +259,9 @@ def main(cfg):
                         optimizer=optimizer, loss_scaler=loss_scaler,
                         tag=tag, score=score,
                     )
+
+        if epoch_callback is not None:
+            epoch_callback(epoch, val_stats)
 
         log_stats = {
             'epoch': epoch,

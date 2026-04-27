@@ -1,4 +1,6 @@
-"""Occupancy decoder evaluation.
+"""DEPRECATED — use eval/evaluate.py which covers SDF, PC, and Occ in one pass.
+
+Occupancy decoder evaluation.
 
 Pipeline per shape:
   1. Encode surface point cloud → latent
