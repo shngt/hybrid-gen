@@ -13,6 +13,7 @@ import math
 from .utils import PreNorm, Attention, FeedForward, subsample
 from .utils import PointEmbed
 from .bottleneck import Bottleneck, KLBottleneck, NormalizedBottleneck
+from .occupancy_scatter_decoder import OccupancyScatterDecoder
 
 
 class PointCloudDecoder(nn.Module):
@@ -232,6 +233,10 @@ class VecSetAutoEncoder(nn.Module):
         pc_decoder_type='fc',
         pc_decoder_layers=4,
         use_checkpoint=False,
+        occ_decoder_type='none',
+        occ_voxel_resolution=64,
+        occ_scatter_resolution=16,
+        occ_feature_dim=64,
     ):
         super().__init__()
 
@@ -296,17 +301,36 @@ class VecSetAutoEncoder(nn.Module):
         else:
             self.pc_decoder = PointCloudDecoder(dim=dim, num_points=num_pc_points)
 
+        # Occupancy decoder (scatter variant only — DCGAN/FiLM live on the PointNet AE).
+        self.occ_decoder_type = occ_decoder_type
+        if occ_decoder_type == 'scatter':
+            latent_dim = bottleneck_args.get('latent_dim', dim)
+            self.occ_decoder = OccupancyScatterDecoder(
+                latent_dim=latent_dim,
+                num_latents=num_latents,
+                scatter_resolution=occ_scatter_resolution,
+                output_resolution=occ_voxel_resolution,
+                feature_dim=occ_feature_dim,
+            )
+        elif occ_decoder_type in (None, 'none'):
+            self.occ_decoder = None
+        else:
+            raise ValueError(f"VecSet AE only supports occ_decoder_type in {{'none','scatter'}}, "
+                             f"got {occ_decoder_type!r}")
+
 
     def encode(self, pc):
         B, N, _ = pc.shape
         assert N == self.num_inputs
-        
+
         if self.query_type == 'point':
             sampled_pc = subsample(pc, N, self.num_latents)
             x = self.point_embed(sampled_pc)
+            q = sampled_pc
         elif self.query_type == 'learnable':
             x = repeat(self.latents.weight, 'n d -> b n d', b = B)
-            
+            q = None
+
         pc_embeddings = self.point_embed(pc)
 
         cross_attn, cross_ff = self.cross_attend_blocks
@@ -315,6 +339,9 @@ class VecSetAutoEncoder(nn.Module):
         x = cross_ff(x) + x
 
         bottleneck = self.bottleneck.pre(x)
+        # Expose FPS anchor positions in [-1,1]^3 for coordinate-aware decoders
+        # (e.g. OccupancyScatterDecoder). None when query_type='learnable'.
+        bottleneck['q'] = q
         return bottleneck
 
     def learn(self, x):
@@ -335,11 +362,15 @@ class VecSetAutoEncoder(nn.Module):
         return x
     
     def decode(self, x, queries):
-        
+
         queries_embeddings = self.point_embed(queries)
         latents = self.decoder_cross_attn(queries_embeddings, context = x)
-        
+
         return self.to_outputs(latents)
+
+    def sdf_decoder(self, latent, queries):
+        """PointNet-AE-compatible shim: (latent[B,M,dim], queries[B,n,3]) -> [B,n]."""
+        return self.decode(latent, queries).squeeze(-1)
 
     def forward(self, pc, queries=None, block_size=100000, active=None):
         """
@@ -353,7 +384,17 @@ class VecSetAutoEncoder(nn.Module):
 
         bottleneck = self.encode(pc)
         x = self.learn(bottleneck['x'])
-        result = {**bottleneck}
+        # Expose post-learn tokens as 'latent' so cross-decoder / sdf-occ
+        # consistency hooks (which expect PointNet-style outputs['latent'])
+        # work for VecSet as well.
+        result = {**bottleneck, 'latent': x}
+
+        if 'occ' in active and self.occ_decoder is not None:
+            q = bottleneck.get('q')
+            if q is None:
+                raise RuntimeError("Scatter occ decoder requires query_type='point' "
+                                   "so FPS anchor positions are available.")
+            result['occ'] = self.occ_decoder(bottleneck['x'], q)
 
         if 'sdf' in active:
             if queries is None:
@@ -376,7 +417,11 @@ class VecSetAutoEncoder(nn.Module):
 def create_autoencoder(depth=24, dim=512, M=512, N=2048, query_type='point',
                        bottleneck=None, bottleneck_args={}, num_pc_points=8192,
                        pc_decoder_type='fc', pc_decoder_layers=4,
-                       use_checkpoint=False):
+                       use_checkpoint=False,
+                       occ_decoder_type='none',
+                       occ_voxel_resolution=64,
+                       occ_scatter_resolution=16,
+                       occ_feature_dim=64):
     model = VecSetAutoEncoder(
         depth=depth, dim=dim, output_dim=1, num_inputs=N,
         num_latents=M, query_type=query_type,
@@ -386,6 +431,10 @@ def create_autoencoder(depth=24, dim=512, M=512, N=2048, query_type='point',
         pc_decoder_type=pc_decoder_type,
         pc_decoder_layers=pc_decoder_layers,
         use_checkpoint=use_checkpoint,
+        occ_decoder_type=occ_decoder_type,
+        occ_voxel_resolution=occ_voxel_resolution,
+        occ_scatter_resolution=occ_scatter_resolution,
+        occ_feature_dim=occ_feature_dim,
     )
     return model
 
@@ -537,7 +586,12 @@ def point_vec1024x16_dim1024_depth24_nb_patch_pc(pc_size=8192, num_pc_points=819
 
 # Full + FPS queries + latent_dim=32 (matches original VecSetX reference checkpoint)
 def point_vec1024x32_dim1024_depth24_nb_patch_pc(pc_size=8192, num_pc_points=8192,
-                                                    pc_decoder_layers=2, use_checkpoint=False, **kwargs):
+                                                    pc_decoder_layers=2, use_checkpoint=False,
+                                                    occ_decoder_type='none',
+                                                    voxel_resolution=64,
+                                                    occ_scatter_resolution=16,
+                                                    occ_feature_dim=64,
+                                                    **kwargs):
     return create_autoencoder(
         depth=24, dim=1024, M=1024,
         N=pc_size, query_type='point',
@@ -547,6 +601,10 @@ def point_vec1024x32_dim1024_depth24_nb_patch_pc(pc_size=8192, num_pc_points=819
         pc_decoder_type='patch',
         pc_decoder_layers=pc_decoder_layers,
         use_checkpoint=use_checkpoint,
+        occ_decoder_type=occ_decoder_type,
+        occ_voxel_resolution=voxel_resolution,
+        occ_scatter_resolution=occ_scatter_resolution,
+        occ_feature_dim=occ_feature_dim,
     )
 
 

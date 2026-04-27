@@ -29,6 +29,7 @@ optimizer:
 
 data:
   augment: false
+  categories: "04379243"
 
 output_dir: output/ae/exp_both_nosurfel_1k
 log_dir: output/ae/exp_both_nosurfel_1k

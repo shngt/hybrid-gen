@@ -133,62 +133,62 @@ class ShapeNet(data.Dataset):
         if self.transform:
             surface, points = self.transform(surface, points)
 
-        # if self.split == 'train' and self.augment:
-        #     perm = torch.randperm(3)
-        #     points          = points[:, perm]
-        #     surface         = surface[:, perm]
-        #     gt_pc           = gt_pc[:, perm]
-        #     gt_normals      = gt_normals[:, perm]
-        #     surface_normals = surface_normals[:, perm]
+        if self.split == 'train' and self.augment:
+            perm = torch.randperm(3)
+            points          = points[:, perm]
+            surface         = surface[:, perm]
+            gt_pc           = gt_pc[:, perm]
+            gt_normals      = gt_normals[:, perm]
+            surface_normals = surface_normals[:, perm]
 
-        #     # Axis permutation on occ grid: permute spatial dims to match
-        #     if occ_grid is not None:
-        #         perm_np = perm.numpy()
-        #         occ_grid = np.ascontiguousarray(np.transpose(occ_grid, perm_np))
+            # Axis permutation on occ grid: permute spatial dims to match
+            if occ_grid is not None:
+                perm_np = perm.numpy()
+                occ_grid = np.ascontiguousarray(np.transpose(occ_grid, perm_np))
 
-        #     negative = torch.randint(2, size=(3,)) * 2 - 1
-        #     points          *= negative[None]
-        #     surface         *= negative[None]
-        #     gt_pc           *= negative[None]
-        #     gt_normals      *= negative[None]
-        #     surface_normals *= negative[None]   # normals flip with axes
+            negative = torch.randint(2, size=(3,)) * 2 - 1
+            points          *= negative[None]
+            surface         *= negative[None]
+            gt_pc           *= negative[None]
+            gt_normals      *= negative[None]
+            surface_normals *= negative[None]   # normals flip with axes
 
-        #     # Axis flip on occ grid: flip spatial dims where negative == -1
-        #     if occ_grid is not None:
-        #         for ax in range(3):
-        #             if negative[ax] < 0:
-        #                 occ_grid = np.flip(occ_grid, axis=ax)
-        #         occ_grid = np.ascontiguousarray(occ_grid)
+            # Axis flip on occ grid: flip spatial dims where negative == -1
+            if occ_grid is not None:
+                for ax in range(3):
+                    if negative[ax] < 0:
+                        occ_grid = np.flip(occ_grid, axis=ax)
+                occ_grid = np.ascontiguousarray(occ_grid)
 
-        #     roll  = torch.randn(1)
-        #     yaw   = torch.randn(1)
-        #     pitch = torch.randn(1)
-        #     t0, t1 = torch.zeros(1), torch.ones(1)
+            roll  = torch.randn(1)
+            yaw   = torch.randn(1)
+            pitch = torch.randn(1)
+            t0, t1 = torch.zeros(1), torch.ones(1)
 
-        #     RX = torch.stack([
-        #         torch.stack([t1, t0, t0]),
-        #         torch.stack([t0, torch.cos(roll), -torch.sin(roll)]),
-        #         torch.stack([t0, torch.sin(roll),  torch.cos(roll)]),
-        #     ]).reshape(3, 3)
-        #     RY = torch.stack([
-        #         torch.stack([ torch.cos(pitch), t0, torch.sin(pitch)]),
-        #         torch.stack([t0, t1, t0]),
-        #         torch.stack([-torch.sin(pitch), t0, torch.cos(pitch)]),
-        #     ]).reshape(3, 3)
-        #     RZ = torch.stack([
-        #         torch.stack([torch.cos(yaw), -torch.sin(yaw), t0]),
-        #         torch.stack([torch.sin(yaw),  torch.cos(yaw), t0]),
-        #         torch.stack([t0, t0, t1]),
-        #     ]).reshape(3, 3)
+            RX = torch.stack([
+                torch.stack([t1, t0, t0]),
+                torch.stack([t0, torch.cos(roll), -torch.sin(roll)]),
+                torch.stack([t0, torch.sin(roll),  torch.cos(roll)]),
+            ]).reshape(3, 3)
+            RY = torch.stack([
+                torch.stack([ torch.cos(pitch), t0, torch.sin(pitch)]),
+                torch.stack([t0, t1, t0]),
+                torch.stack([-torch.sin(pitch), t0, torch.cos(pitch)]),
+            ]).reshape(3, 3)
+            RZ = torch.stack([
+                torch.stack([torch.cos(yaw), -torch.sin(yaw), t0]),
+                torch.stack([torch.sin(yaw),  torch.cos(yaw), t0]),
+                torch.stack([t0, t0, t1]),
+            ]).reshape(3, 3)
 
-        #     R = torch.mm(torch.mm(RZ, RY), RX)
-        #     points          = torch.mm(points, R).detach()
-        #     surface         = torch.mm(surface, R).detach()
-        #     gt_pc           = torch.mm(gt_pc, R).detach()
-        #     gt_normals      = torch.mm(gt_normals, R).detach()
-        #     surface_normals = torch.mm(surface_normals, R).detach()  # R^{-T}=R for orthogonal R
-        #     # Note: occ_grid is NOT rotated — rotation would require 3D resampling.
-        #     # Perm + flip are exact; the small random rotation is not applied to the grid.
+            R = torch.mm(torch.mm(RZ, RY), RX)
+            points          = torch.mm(points, R).detach()
+            surface         = torch.mm(surface, R).detach()
+            gt_pc           = torch.mm(gt_pc, R).detach()
+            gt_normals      = torch.mm(gt_normals, R).detach()
+            surface_normals = torch.mm(surface_normals, R).detach()  # R^{-T}=R for orthogonal R
+            # Note: occ_grid is NOT rotated — rotation would require 3D resampling.
+            # Perm + flip are exact; the small random rotation is not applied to the grid.
 
         occ_grid_t = torch.from_numpy(occ_grid).float() if occ_grid is not None else torch.empty(0)
         sdf_grid_t = torch.from_numpy(sdf_grid).float() if sdf_grid is not None else torch.empty(0)

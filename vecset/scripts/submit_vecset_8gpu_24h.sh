@@ -37,4 +37,4 @@ srun torchrun \
     --rdzv_id=$SLURM_JOB_ID \
     --rdzv_backend=c10d \
     --rdzv_endpoint=$MASTER_ADDR:$MASTER_PORT \
-    train.py ${1:?Usage: sbatch submit_vecset_8gpu_24h.sh <config.yaml>} train.accum_iter=4
+    train.py ${1:?Usage: sbatch submit_vecset_8gpu_24h.sh <config.yaml> [extra overrides...]} "${@:2}" train.accum_iter=4

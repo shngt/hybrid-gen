@@ -422,48 +422,54 @@ def sdf_occ_l2_consistency(model, latent, occ_out, resolution=64,
 
 def cross_decoder_consistency(model, latent, pc_pred, lambda_normal,
                               n_subsample=1024, bidirectional=False):
-    """Cross-decoder consistency: align PC decoder normals with SDF gradients.
+    """Cross-decoder consistency: SDF=0 at PC-predicted points (+ normal align).
 
-    Queries the SDF decoder at the PC decoder's predicted positions and
-    compares the SDF gradient direction with the predicted surfel normals.
+    Queries the SDF decoder at the PC decoder's predicted positions and asks
+    SDF(p)≈0. When pc_pred carries normals (last dim ≥ 6), additionally aligns
+    the SDF gradient direction with the predicted surfel normals.
 
-    Loss = f(p)² + λ * ||n_pred - ∇f/||∇f||||²
+    Loss = f(p)² + λ * ||n_pred - ∇f/||∇f||||²       (with normals)
+    Loss = f(p)²                                       (xyz-only PC head)
 
     Args:
         model:     model (or model.module for DDP) — needs .sdf_decoder
-        latent:    [B, latent_dim] encoder output
-        pc_pred:   [B, N, 6] predicted surfels (xyz + normals)
-        lambda_normal: weight for normal alignment term
+        latent:    encoder output (PointNet: [B,D]; VecSet: [B,M,D])
+        pc_pred:   [B, N, 3] (xyz only) or [B, N, 6] (xyz + normals)
+        lambda_normal: weight for normal alignment term (ignored if no normals)
         n_subsample: subsample predicted points for memory efficiency
         bidirectional: if True, gradients flow to both SDF and PC decoders;
                        if False (default), only the SDF decoder is trained
     """
-    pred_xyz     = pc_pred[:, :, :3]
-    pred_normals = F.normalize(pc_pred[:, :, 3:], dim=-1)
+    has_normals = pc_pred.shape[-1] >= 6
+    pred_xyz = pc_pred[:, :, :3]
+    pred_normals = F.normalize(pc_pred[:, :, 3:6], dim=-1) if has_normals else None
 
     # Subsample for memory
     if pred_xyz.shape[1] > n_subsample:
         idx = torch.randperm(pred_xyz.shape[1], device=pred_xyz.device)[:n_subsample]
         pred_xyz     = pred_xyz[:, idx]
-        pred_normals = pred_normals[:, idx]
+        if has_normals:
+            pred_normals = pred_normals[:, idx]
 
-    # xyz always detached+re-enabled: autograd needs leaf tensor for spatial gradient
-    query_pts = pred_xyz.detach().clone().requires_grad_(True)
+    # Query SDF decoder at predicted positions. Leaf tensor needed for grad.
+    query_pts = pred_xyz.detach().clone().requires_grad_(has_normals)
 
-    # Query SDF decoder at predicted positions
     sdf_decoder = model.module.sdf_decoder if hasattr(model, 'module') else model.sdf_decoder
     lat = latent if bidirectional else latent.detach()
     sdf_at_pred = sdf_decoder(lat, query_pts)   # [B, n_subsample]
 
-    # Compute SDF gradient w.r.t. query positions
-    grad = points_gradient(query_pts, sdf_at_pred)           # [B, n_subsample, 3]
-    grad_unit = grad / (grad.norm(dim=-1, keepdim=True) + 1e-8)
+    if has_normals:
+        # Normal alignment via SDF gradient
+        grad = points_gradient(query_pts, sdf_at_pred)
+        grad_unit = grad / (grad.norm(dim=-1, keepdim=True) + 1e-8)
+        normals = pred_normals if bidirectional else pred_normals.detach()
+        norm_align = (normals - grad_unit).pow(2).sum(dim=-1).mean()
+        loss = sdf_at_pred.pow(2).mean() + lambda_normal * norm_align
+    else:
+        # xyz-only PC head: just enforce SDF=0 at predicted points
+        norm_align = torch.zeros((), device=sdf_at_pred.device, dtype=sdf_at_pred.dtype)
+        loss = sdf_at_pred.pow(2).mean()
 
-    # Bidirectional: keep pred_normals in graph so PC decoder gets gradient signal
-    normals = pred_normals if bidirectional else pred_normals.detach()
-    norm_align = (normals - grad_unit).pow(2).sum(dim=-1).mean()
-
-    loss = sdf_at_pred.pow(2).mean() + lambda_normal * norm_align
     return loss, norm_align
 
 
@@ -754,7 +760,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             # Cross-decoder consistency: use predicted surfel normals
             # instead of GT normals to align SDF gradients with PC decoder
             cross_consistency_loss = None
-            if use_consistency and use_normals and 'pc' in active and 'sdf' in active:
+            if use_consistency and 'pc' in active and 'sdf' in active:
                 cross_consistency_loss, cross_norm_align = cross_decoder_consistency(
                     model, outputs['latent'], outputs['pc'],
                     lambda_normal=lambda_normal,

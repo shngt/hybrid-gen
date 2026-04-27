@@ -1,0 +1,44 @@
+# Both consistency variants active at epoch 20: SDF-PC cross-cons +
+# SDF-Occ deadzone (pure hinge: margin_mult == cell_mult).
+model:
+  arch: point_vec1024x32_dim1024_depth24_nb_patch_pc
+  point_cloud_size: 8192
+  use_checkpoint: true
+  use_normals: false
+decoder:
+  active: [sdf, pc, occ]
+  lambda_pc: 1.0
+  use_eikonal: false
+  pc_decoder_layers: 2
+  num_pc_points: 8192
+  gt_pc_size: 8192
+  voxel_resolution: 64
+  occ_decoder_type: scatter
+  occ_scatter_resolution: 16
+  occ_feature_dim: 64
+  lambda_occ: 1.0
+  use_consistency: true
+  consistency_start_epoch: 25
+  lambda_consistency: 1.0
+  bidirectional_consistency: false
+  sdf_occ_consistency_type: deadzone
+  sdf_occ_consistency_start_epoch: 25
+  sdf_occ_consistency_weight: 1.0
+  sdf_occ_deadzone_cell_mult: 1.0
+  sdf_occ_deadzone_margin_mult: 1.0
+  sdf_occ_deadzone_n_samples: 4096
+  sdf_occ_deadzone_sharpness: 20.0
+  sdf_occ_deadzone_detach_sdf: false
+train:
+  epochs: 150
+  warmup_epochs: 5
+  batch_size: 8
+  accum_iter: 8
+optimizer:
+  blr: 5.0e-5
+  weight_decay: 0.05
+data:
+  folder: /scratch/09030/shngt/3d_joint_rep/data/shapenet_npz
+  augment: false
+output_dir: output/ae/vecset_full_both_occ_scatter_ld32_noeik_midlr_bothcons20
+log_dir: output/ae/vecset_full_both_occ_scatter_ld32_noeik_midlr_bothcons20

@@ -26,6 +26,10 @@ def build_model(cfg, device='cpu'):
     )
     if 'xattn_pc' in cfg.model.arch:
         model_kwargs['pc_decoder_layers'] = getattr(cfg.decoder, 'pc_decoder_layers', 4)
+    # Scatter occ decoder kwargs only apply to the VecSet patch_pc arch we wired
+    if 'patch_pc' in cfg.model.arch:
+        model_kwargs['occ_scatter_resolution'] = getattr(cfg.decoder, 'occ_scatter_resolution', 16)
+        model_kwargs['occ_feature_dim'] = getattr(cfg.decoder, 'occ_feature_dim', 64)
     model = model_registry.__dict__[cfg.model.arch](**model_kwargs)
     model.to(device)
     return model

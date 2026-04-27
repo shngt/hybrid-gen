@@ -1,0 +1,26 @@
+# Same as vecset_full_sdf_ld32_noeik_lowlr but blr=5e-5 (2.5× lowlr).
+# Tests whether the lowlr breakthrough allows a higher effective LR while still
+# avoiding the 0.235 plateau that the original blr=1e-4 runs hit.
+model:
+  arch: point_vec1024x32_dim1024_depth24_nb
+  point_cloud_size: 8192
+  use_checkpoint: true
+  use_normals: false
+decoder:
+  active: [sdf]
+  use_eikonal: false
+  use_consistency: false
+  gt_pc_size: 8192
+train:
+  epochs: 800
+  warmup_epochs: 5
+  batch_size: 8
+  accum_iter: 8
+optimizer:
+  blr: 5.0e-5
+  weight_decay: 0.05
+data:
+  folder: /scratch/09030/shngt/3d_joint_rep/data/shapenet_npz
+  augment: false
+output_dir: output/ae/vecset_full_sdf_ld32_noeik_midlr
+log_dir: output/ae/vecset_full_sdf_ld32_noeik_midlr

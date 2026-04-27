@@ -1,0 +1,27 @@
+# Sphere-normalized variant with high LR (1e-3) and gradient clipping disabled.
+# Based on vecset_full_sdf_ld32_noeik_lowlr_spher; tests whether sphere data is
+# stable enough to take a ~50x larger blr without clipping the grad norm.
+model:
+  arch: point_vec1024x32_dim1024_depth24_nb
+  point_cloud_size: 8192
+  use_checkpoint: true
+  use_normals: false
+decoder:
+  active: [sdf]
+  use_eikonal: false
+  use_consistency: false
+  gt_pc_size: 8192
+train:
+  epochs: 800
+  warmup_epochs: 5
+  batch_size: 8
+  accum_iter: 8
+  clip_grad: null
+optimizer:
+  blr: 1.0e-3
+  weight_decay: 0.05
+data:
+  folder: /scratch/09030/shngt/3d_joint_rep/data/shapenet_npz_spher
+  augment: false
+output_dir: output/ae/vecset_full_sdf_ld32_noeik_highlr_noclip_spher
+log_dir: output/ae/vecset_full_sdf_ld32_noeik_highlr_noclip_spher

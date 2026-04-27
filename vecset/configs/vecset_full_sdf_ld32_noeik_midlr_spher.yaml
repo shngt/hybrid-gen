@@ -1,0 +1,28 @@
+# Match HF point_vec1024x32 recipe as closely as possible: blr=5e-5,
+# wd=0.05, eff_batch=256 (8gpu × bs8 × accum_iter=4 from submit script),
+# clip=1.0 (base default), eikonal off, sdf-only — but on sphere-normalized
+# data (sdf_gen recipe). Probes whether the data-norm switch alone closes the
+# 30× CD-median gap to the HF reference.
+model:
+  arch: point_vec1024x32_dim1024_depth24_nb
+  point_cloud_size: 8192
+  use_checkpoint: true
+  use_normals: false
+decoder:
+  active: [sdf]
+  use_eikonal: false
+  use_consistency: false
+  gt_pc_size: 8192
+train:
+  epochs: 150
+  warmup_epochs: 5
+  batch_size: 8
+  accum_iter: 8
+optimizer:
+  blr: 5.0e-5
+  weight_decay: 0.05
+data:
+  folder: /scratch/09030/shngt/3d_joint_rep/data/shapenet_npz_spher
+  augment: false
+output_dir: output/ae/vecset_full_sdf_ld32_noeik_midlr_spher
+log_dir: output/ae/vecset_full_sdf_ld32_noeik_midlr_spher

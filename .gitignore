@@ -32,6 +32,9 @@ vecset/launch_*.sh
 # Data (transfer separately)
 data/
 
+# Claude Code session files
+.claude/
+
 # OS
 .DS_Store
 

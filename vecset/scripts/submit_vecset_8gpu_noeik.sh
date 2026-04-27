@@ -34,8 +34,8 @@ srun torchrun \
     --rdzv_id=$SLURM_JOB_ID \
     --rdzv_backend=c10d \
     --rdzv_endpoint=$MASTER_ADDR:$MASTER_PORT \
-    train.py configs/vecset_full_sdf_ld32_noeik.yaml \
+    train.py configs/vecset_full_sdf_ld32_noeik_lowlr.yaml \
     train.accum_iter=4 \
     train.save_every=25 \
-    output_dir=output/ae/vecset_full_sdf_ld32_noeik_8gpu \
-    log_dir=output/ae/vecset_full_sdf_ld32_noeik_8gpu
+    output_dir=output/ae/vecset_full_sdf_ld32_noeik_lowlr_8gpu \
+    log_dir=output/ae/vecset_full_sdf_ld32_noeik_lowlr_8gpu
