@@ -25,7 +25,7 @@ from utils.config import load_config, save_config
 from utils.shapenet import ShapeNet
 from utils.misc import NativeScalerWithGradNormCount as NativeScaler
 import models as model_registry
-from engines.engine_ae import train_one_epoch, val_one_epoch
+from engines.engine_ae import train_one_epoch, val_one_epoch, load_flow_sampler
 
 
 def main(cfg, epoch_callback=None):
@@ -196,6 +196,13 @@ def main(cfg, epoch_callback=None):
     if global_rank == 0:
         save_config(cfg, cfg.output_dir)
 
+    # Load flow sampler for manifold consistency if configured
+    flow_sampler = None
+    flow_ckpt = getattr(cfg.decoder, 'flow_manifold_ckpt', None)
+    if flow_ckpt:
+        flow_n_steps = getattr(cfg.decoder, 'flow_manifold_n_steps', 10)
+        flow_sampler = load_flow_sampler(flow_ckpt, device, n_steps=flow_n_steps)
+
     print(f"Training for {cfg.train.epochs} epochs")
     start_time = time.time()
 
@@ -216,6 +223,7 @@ def main(cfg, epoch_callback=None):
             cfg.train.clip_grad,
             log_writer=log_writer,
             args=cfg,
+            flow_sampler=flow_sampler,
         )
 
         val_stats = val_one_epoch(

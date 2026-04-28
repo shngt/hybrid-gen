@@ -55,16 +55,6 @@ def main():
     flow_model.eval()
     print(f"Loaded flow model from {args.flow_ckpt} (epoch {flow_ckpt['epoch']})")
 
-    # Load whitening stats if they exist
-    stats_path = os.path.join(os.path.dirname(args.flow_ckpt), 'latent_stats.pt')
-    latent_stats = None
-    if os.path.exists(stats_path):
-        latent_stats = torch.load(stats_path, map_location=device, weights_only=False)
-        # Move tensors to device
-        for k, v in latent_stats.items():
-            if isinstance(v, torch.Tensor):
-                latent_stats[k] = v.to(device)
-        print(f"Loaded latent whitening stats (mode: {latent_stats.get('mode', 'zscore')})")
 
     # ── Load autoencoder ─────────────────────────────────────────────────────
     ae_cfg = load_config(args.ae_config)
@@ -79,17 +69,6 @@ def main():
         latents = flow_model.sample_midpoint(args.n_samples, args.n_steps, device)
     else:
         latents = flow_model.sample(args.n_samples, args.n_steps, device)
-
-    # Inverse whitening transform
-    if latent_stats is not None:
-        mode = latent_stats.get('mode', 'zscore')
-        if mode == 'pca':
-            # Inverse PCA: unscale, rotate back, add mean
-            scale = latent_stats['singular_values'] / float(latent_stats['n_samples'] - 1) ** 0.5
-            latents = (latents * scale.clamp(min=1e-8)) @ latent_stats['components'] + latent_stats['mean']
-        else:
-            # z-score: latents * std + mean
-            latents = latents * latent_stats['std'] + latent_stats['mean']
 
     # ── Decode to meshes ─────────────────────────────────────────────────────
     os.makedirs(args.output_dir, exist_ok=True)

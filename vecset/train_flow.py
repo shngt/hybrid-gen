@@ -31,64 +31,11 @@ from utils.config import load_config, save_config
 # ── Latent Dataset ───────────────────────────────────────────────────────────
 
 class LatentDataset(torch.utils.data.Dataset):
-    """Dataset wrapping cached latent tensors with optional PCA whitening."""
-    def __init__(self, pt_path: str, whiten: str = 'none',
-                 pca_stats: dict = None):
-        """
-        Args:
-            pt_path: path to cached latents .pt file
-            whiten: 'none' | 'zscore' | 'pca'
-            pca_stats: pre-computed {'mean', 'components', 'singular_values'}
-                       from training set (required for val set with pca)
-        """
+    """Dataset wrapping cached latent tensors."""
+    def __init__(self, pt_path: str):
         data = torch.load(pt_path, map_location='cpu', weights_only=False)
         self.latents = data['latents'].float()  # [N, D]
         self.paths = data.get('paths', [None] * len(self.latents))
-        self.pca_stats = None
-
-        if whiten == 'zscore':
-            if pca_stats is not None:
-                mean, std = pca_stats['mean'], pca_stats['std']
-            else:
-                mean = self.latents.mean(dim=0)
-                std = self.latents.std(dim=0).clamp(min=1e-6)
-            self.latents = (self.latents - mean) / std
-            self.pca_stats = {'mode': 'zscore', 'mean': mean, 'std': std}
-
-        elif whiten == 'pca':
-            if pca_stats is not None:
-                stats = pca_stats
-            else:
-                stats = self._compute_pca(self.latents)
-            self.latents = self._apply_pca(self.latents, stats)
-            self.pca_stats = stats
-
-    @staticmethod
-    def _compute_pca(z: torch.Tensor) -> dict:
-        """Compute PCA whitening transform from data."""
-        mean = z.mean(dim=0)
-        z_c = z - mean
-        # SVD on centered data
-        U, S, Vt = torch.linalg.svd(z_c, full_matrices=False)
-        # Vt rows are principal components; S are singular values
-        # Whitened = (z - mean) @ V @ diag(1/s) * sqrt(N-1)
-        # We scale so each component has unit variance
-        return {
-            'mode': 'pca',
-            'mean': mean,
-            'components': Vt,          # [D, D] — rows are PCs
-            'singular_values': S,      # [D]
-            'n_samples': z.shape[0],
-        }
-
-    @staticmethod
-    def _apply_pca(z: torch.Tensor, stats: dict) -> torch.Tensor:
-        """Apply PCA whitening: center, rotate, scale to unit variance."""
-        z_c = z - stats['mean']
-        # Project onto PCs and whiten
-        scale = stats['singular_values'] / float(stats['n_samples'] - 1) ** 0.5
-        z_white = (z_c @ stats['components'].T) / scale.clamp(min=1e-8)
-        return z_white
 
     def __len__(self):
         return len(self.latents)
@@ -184,31 +131,12 @@ def main(cfg):
 
     assert os.path.exists(train_pt), f"Missing {train_pt} — run cache_latents.py first"
 
-    # Whitening: compute from train set, apply to both
-    whiten = getattr(cfg.flow, 'whiten', 'none')
-    # Backward compat: normalize_latents=true → zscore
-    if whiten == 'none' and getattr(cfg.flow, 'normalize_latents', False):
-        whiten = 'zscore'
-
-    dataset_train = LatentDataset(train_pt, whiten=whiten)
-    dataset_val = LatentDataset(
-        val_pt, whiten=whiten,
-        pca_stats=dataset_train.pca_stats,
-    ) if os.path.exists(val_pt) else None
+    dataset_train = LatentDataset(train_pt)
+    dataset_val = LatentDataset(val_pt) if os.path.exists(val_pt) else None
 
     latent_dim = dataset_train.latents.shape[1]
-    print(f"Latent dim: {latent_dim}  Train: {len(dataset_train)}  Whiten: {whiten}"
+    print(f"Latent dim: {latent_dim}  Train: {len(dataset_train)}"
           + (f"  Val: {len(dataset_val)}" if dataset_val else ""))
-
-    if dataset_train.pca_stats is not None:
-        os.makedirs(cfg.output_dir, exist_ok=True)
-        torch.save(dataset_train.pca_stats,
-                    os.path.join(cfg.output_dir, 'latent_stats.pt'))
-        print(f"Saved latent whitening stats to {cfg.output_dir}/latent_stats.pt")
-        # Print whitened data stats for sanity check
-        z = dataset_train.latents
-        print(f"  Whitened data — mean: {z.mean():.4f}, std: {z.std():.4f}, "
-              f"per-dim std range: [{z.std(0).min():.3f}, {z.std(0).max():.3f}]")
 
     loader_train = torch.utils.data.DataLoader(
         dataset_train, batch_size=cfg.train.batch_size,

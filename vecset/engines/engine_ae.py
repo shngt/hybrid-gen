@@ -477,23 +477,11 @@ def cross_decoder_consistency(model, latent, pc_pred, lambda_normal,
 
 def build_manifold_latents(latent, interp_enabled=True, noise_enabled=True,
                            noise_std=0.1, noise_std_mode='fraction'):
-    """Synthesize on-manifold latents from a batch of real encoder latents.
+    """Synthesize on-manifold latents from a batch of real encoder latents via
+    interpolation and/or additive noise. Used as a fallback when no flow model
+    is provided.
 
-    Used to apply self-consistency losses (cross-cons, sdf-occ cons) at points
-    that are not in the training set, pushing the decoder pair to agree across
-    a richer region of the latent space.
-
-    Returns a list of tensors each with the same [B, D] shape as `latent`.
-    Keeps the real latent in the autograd graph so the encoder is also pulled
-    by the manifold losses.
-
-    Args:
-        interp_enabled: if True, add α·z_i + (1-α)·z_{perm(i)}, α ~ U[0,1].
-        noise_enabled:  if True, add z_i + σ · N(0, 1).
-        noise_std:      scalar σ.
-        noise_std_mode: 'fraction' multiplies σ by detached per-dim batch std
-                        of the latent (scale-invariant to whatever the encoder
-                        settles on); 'absolute' uses σ as-is.
+    Returns a list of [B, D] tensors. Gradients flow back to the encoder.
     """
     out = []
     B, D = latent.shape
@@ -508,6 +496,46 @@ def build_manifold_latents(latent, interp_enabled=True, noise_enabled=True,
             scale = noise_std
         out.append(latent + torch.randn_like(latent) * scale)
     return out
+
+
+def load_flow_sampler(ckpt_path: str, device: torch.device, n_steps: int = 10):
+    """Load a trained RectifiedFlow checkpoint and return a sampling callable.
+
+    The returned function samples B latents from the flow model in n_steps
+    Euler steps. The latents are detached from the autograd graph — manifold
+    consistency applied to them trains only the decoders, not the encoder.
+
+    Args:
+        ckpt_path: path to flow checkpoint saved by train_flow.py
+        device: target device
+        n_steps: Euler integration steps (10 is fast; 50+ for higher quality)
+    Returns:
+        sample_fn: (B: int) -> Tensor[B, D]  (on `device`, no grad)
+    """
+    from models.rectified_flow import RectifiedFlow
+    ckpt = torch.load(ckpt_path, map_location='cpu', weights_only=False)
+    cfg = ckpt['cfg']
+    latent_dim = cfg['model']['latent_dim']
+    flow_cfg = cfg['flow']
+    model = RectifiedFlow(
+        latent_dim=latent_dim,
+        hidden_dim=flow_cfg['hidden_dim'],
+        n_layers=flow_cfg['n_layers'],
+        time_dim=flow_cfg['time_dim'],
+        dropout=0.0,
+        logit_normal=flow_cfg.get('logit_normal', True),
+    ).to(device)
+    model.load_state_dict(ckpt['model'])
+    model.eval()
+    for p in model.parameters():
+        p.requires_grad_(False)
+    print(f"Loaded flow sampler from {ckpt_path} (ep {ckpt.get('epoch', '?')}, {n_steps} steps)")
+
+    def sample_fn(B: int) -> torch.Tensor:
+        with torch.no_grad():
+            return model.sample(B, n_steps, device)
+
+    return sample_fn
 
 
 def _latent_grad_norm(loss, latent):
@@ -585,7 +613,7 @@ def _compute_sdf_losses(output, labels, points, n_query, n_surf, n_vol,
 def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                     data_loader: Iterable, optimizer: torch.optim.Optimizer,
                     device: torch.device, epoch: int, loss_scaler, max_norm: float = 0,
-                    log_writer=None, args=None):
+                    log_writer=None, args=None, flow_sampler=None):
     model.train(True)
     metric_logger = misc.MetricLogger(delimiter="  ")
     metric_logger.add_meter('lr', misc.SmoothedValue(window_size=1, fmt='{value:.6f}'))
@@ -817,13 +845,18 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             manifold_sdf_occ_loss = None
             if use_manifold_cons and 'latent' in outputs:
                 real_latent = outputs['latent']
-                z_list = build_manifold_latents(
-                    real_latent,
-                    interp_enabled=manifold_interp_enabled,
-                    noise_enabled=manifold_noise_enabled,
-                    noise_std=manifold_noise_std,
-                    noise_std_mode=manifold_noise_std_mode,
-                )
+                if flow_sampler is not None:
+                    # Sample on-manifold latents from the frozen flow model.
+                    # These have no encoder gradient — loss trains decoders only.
+                    z_list = [flow_sampler(real_latent.shape[0])]
+                else:
+                    z_list = build_manifold_latents(
+                        real_latent,
+                        interp_enabled=manifold_interp_enabled,
+                        noise_enabled=manifold_noise_enabled,
+                        noise_std=manifold_noise_std,
+                        noise_std_mode=manifold_noise_std_mode,
+                    )
                 _pc_dec  = (model.module.pc_decoder  if hasattr(model, 'module') else model.pc_decoder)
                 _occ_dec = (model.module.occ_decoder if hasattr(model, 'module') else model.occ_decoder)
                 do_cross   = (cross_consistency_loss is not None) and (_pc_dec is not None)
