@@ -8,7 +8,25 @@ import torch.nn.functional as F
 
 from einops import rearrange, repeat
 
-from torch_cluster import fps
+import fpsample
+
+
+def fps(pos, batch, ratio):
+    """fpsample-backed drop-in for torch_cluster.fps.
+
+    Runs bucket-kdline FPS on CPU (no XPU/CUDA build needed). Per-batch loop;
+    fine for B<=32. Faster than pure-torch GPU FPS for our shapes because we
+    avoid M sequential kernel launches with sync points.
+    """
+    pos_np = pos.detach().cpu().numpy().astype(np.float32, copy=False)
+    batch_np = batch.detach().cpu().numpy()
+    out = []
+    for b in range(int(batch_np.max()) + 1):
+        local = np.where(batch_np == b)[0]
+        n_keep = int(len(local) * ratio)
+        kept = fpsample.bucket_fps_kdline_sampling(pos_np[local], n_keep, h=5)
+        out.append(local[kept])
+    return torch.from_numpy(np.concatenate(out)).to(pos.device)
 
 import math
 import os

@@ -4,8 +4,6 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
-from torch_cluster import fps
-
 from einops import rearrange, repeat
 
 import math

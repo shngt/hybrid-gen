@@ -20,6 +20,7 @@ from omegaconf import OmegaConf
 
 from models.rectified_flow import RectifiedFlow
 from utils.config import load_config
+from utils.misc import ACCEL, ACCEL_TYPE
 from utils.model_builder import build_model, load_checkpoint, decode_pc
 from utils.geometry import query_sdf_grid, extract_mesh
 
@@ -37,7 +38,7 @@ def main():
     parser.add_argument('--seed', type=int, default=42)
     args = parser.parse_args()
 
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    device = torch.device(ACCEL_TYPE if ACCEL.is_available() else 'cpu')
     torch.manual_seed(args.seed)
 
     # ── Load flow model ──────────────────────────────────────────────────────
@@ -98,7 +99,7 @@ def main():
 
     with torch.no_grad():
         for i in range(args.n_samples):
-            torch.cuda.empty_cache()
+            ACCEL.empty_cache()
             latent = latents[i:i+1]  # [1, D]
 
             # SDF mesh via marching cubes

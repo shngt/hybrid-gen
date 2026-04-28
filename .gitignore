@@ -35,6 +35,9 @@ data/
 # Claude Code session files
 .claude/
 
+# Compiler / kernel diagnostics dumped by the IGC SYCL stack on PVC
+vecset/kernel.errors.txt
+
 # OS
 .DS_Store
 

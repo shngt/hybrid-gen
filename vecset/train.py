@@ -34,7 +34,7 @@ def main(cfg, epoch_callback=None):
     print('job dir:', os.path.dirname(os.path.realpath(__file__)))
     print(OmegaConf.to_yaml(cfg))
 
-    device = torch.device(cfg.device)
+    device = torch.device(misc.ACCEL_TYPE if cfg.device == 'auto' else cfg.device)
 
     seed = cfg.train.seed + misc.get_rank()
     torch.manual_seed(seed)

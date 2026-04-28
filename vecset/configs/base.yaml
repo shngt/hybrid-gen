@@ -6,6 +6,7 @@ train:
   accum_iter: 16
   seed: 0
   clip_grad: 1.0
+  save_every: 10              # checkpoint every N epochs (was 50 via fallback)
   # Per-decoder best-metric checkpoints. See notes/eval_sweep_ep500-900.md for
   # the motivation (SDF and Occ best epochs can diverge 300+ epochs under
   # unstable training; a single "best" picks a poor compromise).
@@ -114,7 +115,7 @@ flow:
   sample_steps: 100        # Euler steps for ODE sampling at eval time
 
 # ── Infrastructure (flat — used by misc.py / lr_sched.py unchanged) ───────────
-device: cuda
+device: auto  # 'auto' resolves to xpu if available else cuda; can be set explicitly
 output_dir: output/ae/experiment
 log_dir: output/ae/experiment
 resume: null

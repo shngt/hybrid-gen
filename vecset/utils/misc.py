@@ -10,6 +10,13 @@ import torch.distributed as dist
 from torch import inf
 
 
+# Device-agnostic accelerator namespace. ACCEL is torch.xpu on Intel GPU Max
+# (Ponte Vecchio) systems and torch.cuda elsewhere; ACCEL_TYPE is the matching
+# string ('xpu' or 'cuda') for tensor-creation `device=` kwargs.
+ACCEL_TYPE = 'xpu' if (hasattr(torch, 'xpu') and torch.xpu.is_available()) else 'cuda'
+ACCEL = getattr(torch, ACCEL_TYPE)
+
+
 class SmoothedValue(object):
     """Track a series of values and provide access to smoothed values over a
     window or the global series average.
@@ -34,7 +41,7 @@ class SmoothedValue(object):
         """
         if not is_dist_avail_and_initialized():
             return
-        t = torch.tensor([self.count, self.total], dtype=torch.float64, device='cuda')
+        t = torch.tensor([self.count, self.total], dtype=torch.float64, device=ACCEL_TYPE)
         dist.barrier()
         dist.all_reduce(t)
         t = t.tolist()
@@ -126,7 +133,7 @@ class MetricLogger(object):
             'time: {time}',
             'data: {data}'
         ]
-        if torch.cuda.is_available():
+        if ACCEL.is_available():
             log_msg.append('max mem: {memory:.0f}')
         log_msg = self.delimiter.join(log_msg)
         MB = 1024.0 * 1024.0
@@ -137,12 +144,12 @@ class MetricLogger(object):
             if i % print_freq == 0 or i == len(iterable) - 1:
                 eta_seconds = iter_time.global_avg * (len(iterable) - i)
                 eta_string = str(datetime.timedelta(seconds=int(eta_seconds)))
-                if torch.cuda.is_available():
+                if ACCEL.is_available():
                     print(log_msg.format(
                         i, len(iterable), eta=eta_string,
                         meters=str(self),
                         time=str(iter_time), data=str(data_time),
-                        memory=torch.cuda.max_memory_allocated() / MB))
+                        memory=ACCEL.max_memory_allocated() / MB))
                 else:
                     print(log_msg.format(
                         i, len(iterable), eta=eta_string,
@@ -225,7 +232,7 @@ def init_distributed_mode(args):
             args.distributed = False
             return
         args.rank = int(os.environ['SLURM_PROCID'])
-        args.gpu = args.rank % torch.cuda.device_count()
+        args.gpu = args.rank % ACCEL.device_count()
         args.world_size = ntasks
         node_list = os.environ.get('SLURM_NODELIST', 'localhost')
         import subprocess
@@ -241,8 +248,9 @@ def init_distributed_mode(args):
 
     args.distributed = True
 
-    torch.cuda.set_device(args.gpu)
-    args.dist_backend = 'nccl'
+    ACCEL.set_device(args.gpu)
+    # XCCL is torch 2.8's built-in xpu-native distributed backend; NCCL on cuda.
+    args.dist_backend = 'xccl' if ACCEL_TYPE == 'xpu' else 'nccl'
     print('| distributed init (rank {}): {}, gpu {}'.format(
         args.rank, args.dist_url, args.gpu), flush=True)
     torch.distributed.init_process_group(backend=args.dist_backend, init_method=args.dist_url,
@@ -400,7 +408,7 @@ def load_model(args, model_without_ddp, optimizer, loss_scaler):
 def all_reduce_mean(x):
     world_size = get_world_size()
     if world_size > 1:
-        x_reduce = torch.tensor(x).cuda()
+        x_reduce = torch.tensor(x).to(ACCEL_TYPE)
         dist.all_reduce(x_reduce)
         x_reduce /= world_size
         return x_reduce.item()

@@ -26,6 +26,7 @@ torch.set_num_threads(8)
 
 from models.rectified_flow import RectifiedFlow
 from utils.config import load_config, save_config
+from utils.misc import ACCEL_TYPE
 
 
 # ── Latent Dataset ───────────────────────────────────────────────────────────
@@ -171,7 +172,7 @@ def get_lr(epoch, cfg):
 # ── Main ─────────────────────────────────────────────────────────────────────
 
 def main(cfg):
-    device = torch.device(cfg.device)
+    device = torch.device(ACCEL_TYPE if cfg.device == 'auto' else cfg.device)
 
     torch.manual_seed(cfg.train.seed)
     np.random.seed(cfg.train.seed)

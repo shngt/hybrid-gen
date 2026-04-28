@@ -17,7 +17,12 @@ train:
   epochs: 150
   warmup_epochs: 5
   batch_size: 8
-  accum_iter: 8
+  accum_iter: 2
+  save_every: 10  # ~3 h between checkpoints at ~19 min/epoch on 2-node pvc
+  # eff_batch = 8 * 2 * 16 (world_size on 2-node pvc) = 256
+  # Note: bs=16/accum=1 hit XPU OOM (UR_RESULT_ERROR_OUT_OF_RESOURCES) at peak
+  # of backward+step despite forward fitting at 50/64 GB — peak is well above
+  # post-iter reading.
 optimizer:
   blr: 5.0e-5
   weight_decay: 0.05

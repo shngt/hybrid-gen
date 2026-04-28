@@ -23,6 +23,7 @@ import numpy as np
 from tqdm import tqdm
 
 from utils.config import load_config
+from utils.misc import ACCEL, ACCEL_TYPE
 from utils.shapenet import ShapeNet
 from utils.model_builder import build_model, load_checkpoint, is_vecset, encode as model_encode
 
@@ -60,7 +61,7 @@ def main():
 
     # Pass extra args as OmegaConf dot-notation overrides (e.g. data.folder=...)
     cfg = load_config(args.config, overrides=extra if extra else None)
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    device = torch.device(ACCEL_TYPE if ACCEL.is_available() else 'cpu')
     use_normals = cfg.model.use_normals
 
     model = build_model(cfg, device)

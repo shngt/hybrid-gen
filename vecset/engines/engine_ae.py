@@ -942,7 +942,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             for _opt in _opts:
                 _opt.zero_grad()
 
-        torch.cuda.synchronize()
+        misc.ACCEL.synchronize()
 
         metric_logger.update(loss=loss_value)
         if sdf_losses:

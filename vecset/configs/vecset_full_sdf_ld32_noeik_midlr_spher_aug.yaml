@@ -14,7 +14,7 @@ train:
   epochs: 150
   warmup_epochs: 1
   batch_size: 8
-  accum_iter: 8
+  accum_iter: 2  # eff_batch = 8 * 2 * 16 (2-node pvc world_size) = 256
 optimizer:
   blr: 5.0e-5
   weight_decay: 0.05
