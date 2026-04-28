@@ -1056,8 +1056,12 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     occ_criterion = (torch.nn.BCEWithLogitsLoss()
                      if use_occ and occ_loss_type == 'bce' else None)
 
-    # Sign-error threshold: points with |gt_sdf| < eps are the ones MC cares about.
-    sign_err_eps = float(getattr(args.decoder, 'sdf_sign_err_eps', 0.05))
+    # Sign-error band: points with min_eps < |gt_sdf| < eps are the ones MC cares about.
+    # Excluding the inner |gt_sdf| < min_eps zone matters because near_points are
+    # sampled with σ=0.005 around the surface — half of them have |gt_sdf| smaller
+    # than typical prediction precision, making sign intrinsically a coin flip there.
+    sign_err_eps     = float(getattr(args.decoder, 'sdf_sign_err_eps', 0.05))
+    sign_err_min_eps = float(getattr(args.decoder, 'sdf_sign_err_min_eps', 0.005))
     # Low-res MC on a fixed subset of val shapes (opt-in).
     mc_every       = int(getattr(args.train, 'val_mc_every', 0))       # 0 disables
     mc_n_shapes    = int(getattr(args.train, 'val_mc_n_shapes', 8))
@@ -1113,9 +1117,10 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             near_abs_err = (out_near - gt_near).abs().detach()
             near_err_chunks.append(near_abs_err.flatten().float().cpu())
 
-            # Sign-error fraction restricted to points close to the true surface.
+            # Sign-error fraction restricted to points close to (but not on) the true surface.
             # Wrong sign here corresponds directly to MC topology defects.
-            near_band = (gt_near.abs() < sign_err_eps)
+            gt_near_abs = gt_near.abs()
+            near_band = (gt_near_abs < sign_err_eps) & (gt_near_abs > sign_err_min_eps)
             denom = near_band.float().sum()
             if denom > 0:
                 sign_mismatch = ((out_near * gt_near) < 0) & near_band

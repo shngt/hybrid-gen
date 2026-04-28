@@ -59,7 +59,8 @@ decoder:
   use_eikonal: true     # whether to compute eikonal regularization
   eikonal_ramp_epochs: 0  # if >0, ramp lambda_eikonal from 0→lambda_eikonal over this many epochs
   sdf_clamp: null       # clamp SDF pred+GT to [-delta, delta]; null = no clamping (DeepSDF: 0.1)
-  sdf_sign_err_eps: 0.05 # |gt_sdf|<eps band used for the sign-error val metric (MC-topology-sensitive)
+  sdf_sign_err_eps: 0.05 # upper bound of |gt_sdf| band used for the sign-error val metric (MC-topology-sensitive)
+  sdf_sign_err_min_eps: 0.005 # lower bound of |gt_sdf| band; excludes near-surface samples where sign is intrinsically noise-dominated. ~quarter cell at MC res 128³ (=0.004); bump for coarser MC.
   use_consistency: false  # IGR-style consistency: f(p)^2 + lambda_normal*||n - grad_f/|grad_f|||^2
   consistency_start_epoch: 0  # epoch at which consistency loss activates (0 = from start)
   lambda_normal: 0.01     # weight for normal alignment term in consistency loss
