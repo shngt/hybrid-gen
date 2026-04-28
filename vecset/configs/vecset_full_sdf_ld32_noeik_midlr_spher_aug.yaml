@@ -1,0 +1,25 @@
+# SDF-only, ld32, midlr (blr=5e-5), sphere-normalized data, augmentation ON.
+# warmup=1 matches the original VecSet authors' default (objaverse.py).
+model:
+  arch: point_vec1024x32_dim1024_depth24_nb
+  point_cloud_size: 8192
+  use_checkpoint: true
+  use_normals: false
+decoder:
+  active: [sdf]
+  use_eikonal: false
+  use_consistency: false
+  gt_pc_size: 8192
+train:
+  epochs: 150
+  warmup_epochs: 1
+  batch_size: 8
+  accum_iter: 8
+optimizer:
+  blr: 5.0e-5
+  weight_decay: 0.05
+data:
+  folder: /scratch/09030/shngt/3d_joint_rep/data/shapenet_npz_spher
+  augment: true
+output_dir: output/ae/vecset_full_sdf_ld32_noeik_midlr_spher_aug
+log_dir: output/ae/vecset_full_sdf_ld32_noeik_midlr_spher_aug
