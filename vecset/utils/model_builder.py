@@ -21,6 +21,7 @@ def build_model(cfg, device='cpu'):
         pc_hidden_dim=cfg.model.pc_hidden_dim,
         voxel_resolution=getattr(cfg.decoder, 'voxel_resolution', 0),
         voxel_base_channels=getattr(cfg.decoder, 'voxel_base_channels', 256),
+        voxel_bottleneck_channels=getattr(cfg.decoder, 'voxel_bottleneck_channels', 4),
         occ_decoder_type=getattr(cfg.decoder, 'occ_decoder_type', 'none'),
         use_dec_projections=getattr(cfg.model, 'use_dec_projections', False),
     )

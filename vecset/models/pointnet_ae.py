@@ -316,6 +316,52 @@ class DecoderProjection(nn.Module):
         return z + self.fc2(F.relu(self.fc1(z)))
 
 
+class OccGridDecoderDCGANSlim(nn.Module):
+    """Slim DCGAN: low-rank bottleneck FC, then expand channels at first ConvT.
+
+    Decouples the bottleneck channel count from the upsample-stack channel count.
+    The default DCGAN keeps both at C=64 (large), so the FC layer dominates the
+    parameter budget (~76% of decoder params). Here:
+
+        FC: latent → (C_bot · 4³)            with C_bot small (e.g. 4)
+        ConvT3d(C_bot → C, k=4, s=2):  4³ → 8³  (channel expansion)
+        3× ConvT3d(C → C, k=4, s=2):  8³ → 64³
+        Conv3d(C → 1, k=1):           per-voxel logit
+
+    With latent=256, C_bot=4, C=32 the decoder is ~270k params (vs ~1.38M for
+    OccGridDecoderDCGAN with base=64) — a 5× reduction concentrated on the FC.
+    """
+    def __init__(self, latent_dim: int = 256, base_channels: int = 32,
+                 bottleneck_channels: int = 4):
+        super().__init__()
+        C_bot = bottleneck_channels
+        C     = base_channels
+        self.bottleneck_channels = C_bot
+        self.base_channels       = C
+        self.fc = nn.Linear(latent_dim, C_bot * 4 * 4 * 4)
+
+        # Upsample stack: 4³ → 8³ → 16³ → 32³ → 64³
+        ch = [C_bot, C, C, C, C]
+        blocks = []
+        for i in range(4):
+            blocks.append(nn.Sequential(
+                nn.ConvTranspose3d(ch[i], ch[i + 1], kernel_size=4, stride=2, padding=1),
+                nn.BatchNorm3d(ch[i + 1]),
+                nn.ReLU(inplace=True),
+            ))
+        self.blocks = nn.Sequential(*blocks)
+        self.to_occ = nn.Conv3d(ch[-1], 1, kernel_size=1)
+
+    def forward(self, latent: torch.Tensor) -> torch.Tensor:
+        B = latent.shape[0]
+        x = self.fc(latent).view(B, self.bottleneck_channels, 4, 4, 4)
+        x = self.blocks(x)
+        return self.to_occ(x)
+
+    def predict(self, latent: torch.Tensor) -> torch.Tensor:
+        return torch.sigmoid(self.forward(latent))
+
+
 class OccGridDecoderDCGAN_GN(nn.Module):
     """Same as OccGridDecoderDCGAN but with GroupNorm instead of BatchNorm.
 
@@ -380,6 +426,7 @@ class PointNetAutoEncoder(nn.Module):
         # Occupancy decoder
         voxel_resolution: int = 0,
         voxel_base_channels: int = 256,
+        voxel_bottleneck_channels: int = 4,
         occ_decoder_type: str = 'none',
         # Decoder-specific latent projections (Intervention A)
         use_dec_projections: bool = False,
@@ -412,6 +459,12 @@ class PointNetAutoEncoder(nn.Module):
             self.occ_decoder = OccupancyDecoder3D(
                 latent_dim=latent_dim, resolution=voxel_resolution,
                 base_channels=voxel_base_channels)
+        elif occ_decoder_type == 'dcgan_slim':
+            self.occ_decoder = OccGridDecoderDCGANSlim(
+                latent_dim=latent_dim,
+                base_channels=voxel_base_channels,
+                bottleneck_channels=voxel_bottleneck_channels,
+            )
         else:
             self.occ_decoder = OccGridDecoderDCGAN(
                 latent_dim=latent_dim, base_channels=voxel_base_channels
@@ -473,6 +526,7 @@ def pointnet_deepsdf(pc_size=8192, num_pc_points=8192, use_checkpoint=False,
                      enc_fc_dim=512, sdf_hidden_dim=512, n_sdf_layers=8,
                      sdf_dropout=0.2, sdf_skip_layer=4, pc_hidden_dim=256,
                      voxel_resolution=0, voxel_base_channels=256,
+                     voxel_bottleneck_channels=4,
                      occ_decoder_type='none', use_dec_projections=False):
     """Fully configurable PointNet + DeepSDF autoencoder."""
     return PointNetAutoEncoder(
@@ -483,6 +537,7 @@ def pointnet_deepsdf(pc_size=8192, num_pc_points=8192, use_checkpoint=False,
         num_pc_points=num_pc_points, use_normals=use_normals,
         voxel_resolution=voxel_resolution,
         voxel_base_channels=voxel_base_channels,
+        voxel_bottleneck_channels=voxel_bottleneck_channels,
         occ_decoder_type=occ_decoder_type,
         use_dec_projections=use_dec_projections,
     )
