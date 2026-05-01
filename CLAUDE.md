@@ -95,14 +95,26 @@ Configs: `chairs_both_dcgan`, `chairs_both_dcgan_cons500{,_wt0.5,_xonly,_wt0.5_x
 ### Manifold consistency runs (in progress)
 `chairs_both_dcgan_manifold` and `chairs_both_dcgan_manifold_occdeadzone500_wt1.0` — manifold-interpolation consistency variant. Both in progress; `_manifold_occdeadzone500_wt1.0` has per-epoch evals at ep500–900, ep999 eval pending.
 
-## Code notes (2026-04-22)
+### Logit-target SDF↔Occ hinge investigation (in progress)
+The deadzone hinge with the original prob-space target (`tanh(s·(0.5−occ_prob))`) suffers from σ·sech² double saturation that kills gradient on the OCC decoder at confidently-wrong voxels — diagnosed as the root cause of the mesh-contraction failure mode. Logit-space target (`clamp(-occ_logit/k, -1, 1)`) is now the default for the deadzone variant. See `notes/sdf_occ_hinge_investigation.md` for the full chain (val-metric blind spot, U-shaped collapse trajectory, SDF-vs-OCC GT-correctness on fired voxels, manifold-only ablation design).
+
+Three active runs from this thread:
+- `chairs_both_dcgan_flowmanifold_logithinge100_cross100_wt0.5_resume50` — fix_logit, train-shape + flow-manifold cons. Reaches CD-vs-GT 5.16 at ep999 (vs baseline 3.48). Residual gap is a **transient catastrophic collapse** at ep450–500 affecting ~14% of val shapes, then recovers — opposite of overfitting.
+- `chairs_both_dcgan_flowmanifold_logithinge100_cross100_wt0.5_synthonly` — train-shape cons OFF, manifold cons only. Tests whether moving consistency to synthetic latents avoids the collapse.
+- `chairs_both_dcgan_logithinge100_cross100_wt0.5_trainonly` — control: train-shape cons ON, manifold OFF. Should reproduce fix_logit's collapse if train-shape branch is the destabiliser.
+
+## Code notes (2026-05-01)
 - `engines/engine_ae.py` dispatches on `decoder.sdf_occ_consistency_type`: `chamfer` (surface-face Chamfer+normal), `margin` (hinge-on-sign), `deadzone` (margin with dead zone near boundary), `l2` (direct L2 between two SDF outputs — requires `occ_loss_type: sdf_l1/sdf_l2`). Margin/deadzone controlled by `sdf_occ_margin{,_n_samples,_sharpness,_detach_sdf}`.
+- **Deadzone target space:** `sdf_occ_deadzone_target_space ∈ {prob, logit}` (default `logit`); `sdf_occ_deadzone_logit_scale` (default 5.0) scales the linear region. Logit target avoids the σ·sech² double saturation diagnosed in the prob variant.
 - `decoder.sdf_occ_consistency_end_epoch` (exclusive upper bound) supports non-overlapping schedules.
 - `occ_loss_type: sdf_l1 | sdf_l2` reinterprets the DCGAN occ decoder output as a dense SDF, supervised on `sdf_grid_64`. Used in `occsdfl1`/`occsdfl2` runs.
 - Model `forward()` in both `pointnet_ae.py` and `autoencoder.py` takes an `active` kwarg (set of `{'sdf','pc','occ'}`); inactive decoders are skipped. `active=None` preserves prior behaviour.
+- **Manifold-shape consistency** (`use_manifold_consistency: true`): runs the same cross-cons + SDF↔Occ losses on synthetic latents (interp+noise via `build_manifold_latents`, or flow-sampled via `flow_manifold_ckpt`). Gating is now decoupled from train-shape cons — `do_cross`/`do_sdf_occ` key off active-set + epoch window, so train-shape weights can be 0 with manifold-side still on. `manifold_sdf_occ_weight` (defaults to `sdf_occ_consistency_weight`) lets you set the manifold-side hinge weight independently.
+- **Slim DCGAN occ decoder** (`occ_decoder_type: dcgan_slim`): adds a low-rank bottleneck FC (`voxel_bottleneck_channels`, default 4) decoupled from the conv-stack width (`voxel_base_channels`). With latent=256, C_bot=4, C=32 the decoder is ~270k params (5× smaller than DCGAN base=64) — used for capacity-ablation runs (`chairs_both_dcgan_slim*`).
+- **Val loop now consumes `cat(vol, near)` like train** (`utils/shapenet.py`). Logs `val/loss_vol` and `val/pred_neg_frac`. `pred_neg_frac` (fraction of val SDF queries < 0) is a single robust scalar that catches "all-positive SDF" collapses missed by `loss_near`/`loss_near_p99`/`sdf_sign_err`/`loss_vol` (all of which evaluate at points where `|sdf_gt|` is small or get clamped).
 
 ## Monitoring
 ```bash
 tensorboard --logdir output/ae/
 ```
-Scalars: `loss`, `lr`, `loss_vol`, `loss_near`, `loss_eikonal`, `loss_surface`, `loss_chamfer`, `loss_occ`, `loss_consistency`.
+Scalars: `loss`, `lr`, `loss_vol`, `loss_near`, `loss_eikonal`, `loss_surface`, `loss_chamfer`, `loss_occ`, `loss_consistency`, `val/pred_neg_frac`, `val/loss_vol`.

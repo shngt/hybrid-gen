@@ -28,6 +28,12 @@ vecset/slurm_errs/
 # Shell scripts (machine-specific launch scripts)
 vecset/run_*.sh
 vecset/launch_*.sh
+run_eval_sweep.sh
+eval_sweep.lock
+eval_sweep_cmds.txt
+
+# Transient eval-output dirs (val<N>_<hash>/) created by ad-hoc runs
+vecset/val[0-9]*_*/
 
 # Data (transfer separately)
 data/
