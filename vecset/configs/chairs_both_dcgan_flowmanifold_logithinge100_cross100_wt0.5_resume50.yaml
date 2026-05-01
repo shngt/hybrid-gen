@@ -1,0 +1,75 @@
+model:
+  arch: pointnet_deepsdf
+  use_normals: true
+  point_cloud_size: 8192
+  latent_dim: 256
+  enc_dims: [64, 128, 1024]
+  enc_fc_dim: 512
+  sdf_hidden_dim: 512
+  n_sdf_layers: 8
+  sdf_dropout: 0.2
+  sdf_skip_layer: 4
+  pc_hidden_dim: 256
+
+decoder:
+  active: [sdf, pc, occ]
+  use_eikonal: false
+  sdf_clamp: 0.1
+
+  # Cross (PC↔SDF) consistency from ep 100
+  use_consistency: true
+  consistency_start_epoch: 100
+  consistency_ramp_epochs: 0
+  lambda_consistency: 0.5
+  lambda_normal: 0.1
+  bidirectional_consistency: true
+  lambda_pc: 1.0
+  lambda_normal_pc: 0.1
+  num_pc_points: 8192
+  gt_pc_size: 8192
+
+  voxel_resolution: 64
+  voxel_base_channels: 64
+  occ_decoder_type: dcgan
+  lambda_occ: 1.0
+
+  # SDF↔Occ pure sign-hinge from ep 100, NEW: logit-space target.
+  #   target = clamp(-occ_logit / logit_scale, -1, 1)
+  # Bypasses the σ·sech² double-saturation that killed gradient on the OCC
+  # decoder at confidently-wrong voxels in the prob-space variant.
+  sdf_occ_consistency_type: deadzone
+  sdf_occ_consistency_start_epoch: 100
+  sdf_occ_consistency_weight: 0.5
+  sdf_occ_deadzone_n_samples: 4096
+  sdf_occ_deadzone_sharpness: 20.0       # unused under target_space=logit
+  sdf_occ_deadzone_cell_mult: 1.0
+  sdf_occ_deadzone_margin_mult: 1.0      # pure sign-hinge
+  sdf_occ_deadzone_target_space: logit
+  sdf_occ_deadzone_logit_scale: 5.0
+
+  # Manifold consistency with flow-sampled latents
+  use_manifold_consistency: true
+  manifold_consistency_weight: 0.5
+  flow_manifold_ckpt: output/flow/chairs_both_dcgan_ep100/checkpoint-999.pth
+  flow_manifold_n_steps: 10
+
+train:
+  epochs: 1000
+  batch_size: 16
+  accum_iter: 4
+
+optimizer:
+  blr: 5.0e-4
+  weight_decay: 1.0e-4
+
+data:
+  folder: /mnt/LIVELAB_NAS/shashank/3d_joint_rep/data/shapenet_npz
+  augment: false
+
+# Resume from ep 50 of the prob-target run — well before the deadzone hinge
+# activates at ep 100, so ep 50→99 are identical between the two runs. Only
+# ep 100→999 differ: prob-target vs logit-target.
+resume: output/ae/chairs_both_dcgan_flowmanifold_purehinge100_cross100_wt0.5/checkpoint-50.pth
+
+output_dir: output/ae/chairs_both_dcgan_flowmanifold_logithinge100_cross100_wt0.5_resume50
+log_dir: output/ae/chairs_both_dcgan_flowmanifold_logithinge100_cross100_wt0.5_resume50

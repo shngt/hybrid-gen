@@ -123,12 +123,8 @@ class ShapeNet(data.Dataset):
         near_points = torch.from_numpy(near_points)
         near_sdf    = torch.from_numpy(near_sdf).float()
 
-        if self.split == 'train':
-            points = torch.cat([vol_points, near_points])
-            sdf    = torch.cat([vol_sdf, near_sdf])
-        else:
-            points = near_points
-            sdf    = near_sdf
+        points = torch.cat([vol_points, near_points])
+        sdf    = torch.cat([vol_sdf, near_sdf])
 
         if self.transform:
             surface, points = self.transform(surface, points)

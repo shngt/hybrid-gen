@@ -1,0 +1,83 @@
+model:
+  arch: pointnet_deepsdf
+  use_normals: true
+  point_cloud_size: 8192
+  latent_dim: 256
+  enc_dims: [64, 128, 1024]
+  enc_fc_dim: 512
+  sdf_hidden_dim: 512
+  n_sdf_layers: 8
+  sdf_dropout: 0.2
+  sdf_skip_layer: 4
+  pc_hidden_dim: 256
+
+decoder:
+  active: [sdf, pc, occ]
+  use_eikonal: false
+  sdf_clamp: 0.1
+
+  # Train-shape consistency: OFF. Both cross-cons and SDF↔Occ hinge are
+  # disabled on real shapes. Hypothesis: the destabilising gradient is the
+  # train-shape hinge firing on voxels where the SDF is already right
+  # (~75%) — so dropping that branch should remove the ep450–500 collapse.
+  use_consistency: false
+  consistency_start_epoch: 100
+  consistency_ramp_epochs: 0
+  lambda_consistency: 0.5
+  lambda_normal: 0.1
+  bidirectional_consistency: true
+  lambda_pc: 1.0
+  lambda_normal_pc: 0.1
+  num_pc_points: 8192
+  gt_pc_size: 8192
+
+  voxel_resolution: 64
+  voxel_base_channels: 64
+  occ_decoder_type: dcgan
+  lambda_occ: 1.0
+
+  # Train-shape SDF↔Occ hinge: OFF (weight 0). Manifold-side weight is set
+  # separately via `manifold_sdf_occ_weight` (decoupled from train-shape weight).
+  sdf_occ_consistency_type: deadzone
+  sdf_occ_consistency_start_epoch: 100
+  sdf_occ_consistency_weight: 0.0
+  sdf_occ_deadzone_n_samples: 4096
+  sdf_occ_deadzone_sharpness: 20.0
+  sdf_occ_deadzone_cell_mult: 1.0
+  sdf_occ_deadzone_margin_mult: 1.0
+  sdf_occ_deadzone_target_space: logit
+  sdf_occ_deadzone_logit_scale: 5.0
+
+  # Manifold consistency on flow-sampled latents: ON. Cross-cons + SDF↔Occ
+  # hinge both active on synthetic latents (no GT — purely self-consistency).
+  # Effective scales:
+  #   manifold cross-cons   = manifold_consistency_weight * lambda_consistency = 1.0 * 0.5 = 0.5
+  #   manifold SDF↔Occ hinge = manifold_consistency_weight * manifold_sdf_occ_weight = 1.0 * 0.5 = 0.5
+  # Matches fix_logit's *train-shape* weights (0.5 each) so total cons signal
+  # is comparable to fix_logit, just relocated to manifold latents.
+  use_manifold_consistency: true
+  manifold_consistency_weight: 1.0
+  manifold_sdf_occ_weight: 0.5
+  flow_manifold_ckpt: output/flow/chairs_both_dcgan_ep100/checkpoint-999.pth
+  flow_manifold_n_steps: 10
+
+train:
+  epochs: 1000
+  batch_size: 16
+  accum_iter: 4
+  save_every: 25
+
+optimizer:
+  blr: 5.0e-4
+  weight_decay: 1.0e-4
+
+data:
+  folder: /mnt/LIVELAB_NAS/shashank/3d_joint_rep/data/shapenet_npz
+  augment: false
+
+# Resume from the same ep 50 ckpt as the fix_logit run so trajectories are
+# directly comparable from the cons-activation epoch onwards.
+resume: output/ae/chairs_both_dcgan_flowmanifold_purehinge100_cross100_wt0.5/checkpoint-50.pth
+
+output_dir: output/ae/chairs_both_dcgan_flowmanifold_logithinge100_cross100_wt0.5_synthonly
+log_dir: output/ae/chairs_both_dcgan_flowmanifold_logithinge100_cross100_wt0.5_synthonly

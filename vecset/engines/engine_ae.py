@@ -275,7 +275,8 @@ def sdf_occ_margin_consistency(model, latent, occ_logits, margin,
 def sdf_occ_deadzone_consistency(model, latent, occ_logits, cell_width=None,
                                   n_samples=4096, sharpness=20.0,
                                   cell_mult=1.0, margin_mult=None,
-                                  block_size=8192, detach_sdf=False):
+                                  block_size=8192, detach_sdf=False,
+                                  target_space='logit', logit_scale=5.0):
     """SDF-Occ margin hinge with a resolution-aware dead zone (Qixing Huang).
 
     Near the surface, the voxel grid cannot resolve exact geometry, so SDF
@@ -290,6 +291,21 @@ def sdf_occ_deadzone_consistency(model, latent, occ_logits, cell_width=None,
         target = tanh(sharpness * (0.5 - occ_prob))       # soft sign ∈ (-1, +1)
         mask   = (|sdf_pred| > cell_mult * cell_width)    # detached dead-zone gate
         loss   = mean(relu(margin - target * sdf_pred) * mask)
+
+    Target-space variants (`target_space`)
+    --------------------------------------
+    - 'prob'  (default): target = tanh(sharpness * (0.5 - occ_prob)). The
+              chain rule introduces a σ' factor that is small at confident
+              probabilities (occ_prob → 0/1) AND a sech² factor that is also
+              small there — double saturation kills the gradient on the OCC
+              decoder exactly at confidently-wrong voxels, leaving SDF as the
+              only correctable side (mesh-contraction failure mode).
+    - 'logit': target = clamp(-occ_logit / logit_scale, -1, 1). Linear in
+              `occ_logit` over [-logit_scale, +logit_scale] — gradient on
+              occ_logit is a constant (-1/logit_scale) inside the band, so
+              moderately-wrong voxels (e.g. occ_prob=0.8, logit≈1.4) get a
+              healthy update on OCC instead of vanishing through the σ·sech²
+              chain. Only voxels with |occ_logit| > logit_scale saturate.
 
     With margin_mult == cell_mult, the hinge is zero for any correct-sign
     voxel outside the dead zone, so the loss only fires on actual sign
@@ -315,6 +331,10 @@ def sdf_occ_deadzone_consistency(model, latent, occ_logits, cell_width=None,
                       (pure sign-hinge, loss=0 once signs agree)
         detach_sdf:   stop gradient through sdf_pred (note: encoder gradient
                       still flows via occ path; see CLAUDE.md design notes)
+        target_space: 'prob' (default, back-compat) or 'logit'.
+        logit_scale:  scale for logit-space target (only used when
+                      target_space='logit'). Larger ⇒ wider linear region,
+                      smaller per-voxel gradient magnitude.
     Returns:
         loss:      scalar
         abs_mean:  mean |sdf_pred| at sampled voxels (for monitoring)
@@ -336,15 +356,22 @@ def sdf_occ_deadzone_consistency(model, latent, occ_logits, cell_width=None,
     xx, yy, zz = torch.meshgrid(coords, coords, coords, indexing='ij')
     voxel_centers = torch.stack([xx, yy, zz], dim=-1).reshape(-1, 3)   # [R³, 3]
 
-    occ_prob = torch.sigmoid(occ_logits.squeeze(1)).reshape(B, -1)      # [B, R³]
+    occ_logit_flat = occ_logits.squeeze(1).reshape(B, -1)               # [B, R³]
 
     # Uniform sampling — no boundary bias. Near-boundary voxels are handled
     # by the dead zone; over-sampling them here would add noise, not signal.
     idx = torch.randint(0, R ** 3, (B, n_samples), device=device)       # [B, n]
 
     sampled_pts = voxel_centers[idx]                                     # [B, n, 3]
-    sampled_occ = torch.gather(occ_prob, 1, idx)                         # [B, n] — carries grad
-    target = torch.tanh(sharpness * (0.5 - sampled_occ))                 # [B, n]
+    sampled_logit = torch.gather(occ_logit_flat, 1, idx)                # [B, n] — carries grad
+    if target_space == 'logit':
+        # Linear in occ_logit over [-logit_scale, +logit_scale]; gradient on
+        # occ_logit is constant (-1/logit_scale) inside, zero outside. Avoids
+        # the σ·sech² double saturation of the prob-space variant.
+        target = torch.clamp(-sampled_logit / logit_scale, -1.0, 1.0)
+    else:  # 'prob'
+        sampled_occ = torch.sigmoid(sampled_logit)
+        target = torch.tanh(sharpness * (0.5 - sampled_occ))            # [B, n]
 
     sdf_decoder = model.module.sdf_decoder if hasattr(model, 'module') else model.sdf_decoder
     sdf_chunks = []
@@ -677,6 +704,8 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     sdf_occ_deadzone_cell_mult  = getattr(args.decoder, 'sdf_occ_deadzone_cell_mult', 1.0)
     sdf_occ_deadzone_margin_mult = getattr(args.decoder, 'sdf_occ_deadzone_margin_mult', None)
     sdf_occ_deadzone_detach_sdf = getattr(args.decoder, 'sdf_occ_deadzone_detach_sdf', False)
+    sdf_occ_deadzone_target_space = getattr(args.decoder, 'sdf_occ_deadzone_target_space', 'logit')
+    sdf_occ_deadzone_logit_scale  = getattr(args.decoder, 'sdf_occ_deadzone_logit_scale', 5.0)
     # Chamfer-type specific
     sdf_occ_chamfer_cell_mult = getattr(args.decoder, 'sdf_occ_chamfer_cell_mult', 0.0)
     # L2-type consistency (requires occ_loss_type in {sdf_l1, sdf_l2})
@@ -697,6 +726,12 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     # built from interpolation and/or z+noise. Activates at consistency_start_epoch.
     use_manifold_cons        = getattr(args.decoder, 'use_manifold_consistency', False)
     manifold_cons_weight     = getattr(args.decoder, 'manifold_consistency_weight', 1.0)
+    # Manifold-side SDF↔Occ weight. Defaults to the train-shape weight to keep
+    # legacy configs unchanged. Override when running manifold-only ablations
+    # where train-shape weight is set to 0 but manifold-side should stay active.
+    manifold_sdf_occ_weight  = getattr(args.decoder, 'manifold_sdf_occ_weight', None)
+    if manifold_sdf_occ_weight is None:
+        manifold_sdf_occ_weight = sdf_occ_cons_weight
     manifold_interp_enabled  = getattr(args.decoder, 'manifold_interp_enabled', True)
     manifold_noise_enabled   = getattr(args.decoder, 'manifold_noise_enabled', True)
     manifold_noise_std       = getattr(args.decoder, 'manifold_noise_std', 0.1)
@@ -820,6 +855,8 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                         cell_mult=sdf_occ_deadzone_cell_mult,
                         margin_mult=sdf_occ_deadzone_margin_mult,
                         detach_sdf=sdf_occ_deadzone_detach_sdf,
+                        target_space=sdf_occ_deadzone_target_space,
+                        logit_scale=sdf_occ_deadzone_logit_scale,
                     )
                 elif sdf_occ_cons_type == 'l2':
                     sdf_occ_cons_loss, sdf_occ_pseudo_mean = sdf_occ_l2_consistency(
@@ -859,8 +896,16 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                     )
                 _pc_dec  = (model.module.pc_decoder  if hasattr(model, 'module') else model.pc_decoder)
                 _occ_dec = (model.module.occ_decoder if hasattr(model, 'module') else model.occ_decoder)
-                do_cross   = (cross_consistency_loss is not None) and (_pc_dec is not None)
-                do_sdf_occ = (sdf_occ_cons_loss is not None) and (_occ_dec is not None)
+                # Manifold-cons runs on its own schedule, independent of whether
+                # the train-shape cons losses fired this step. Gate on decoder
+                # availability + active-set + epoch schedule, not on the
+                # train-shape loss objects (which are None when use_consistency
+                # / use_sdf_occ_cons are off but manifold-cons is still wanted).
+                do_cross   = ('pc' in active and 'sdf' in active) and (_pc_dec is not None)
+                do_sdf_occ = (use_occ and 'sdf' in active and 'occ' in active
+                              and 'occ' in outputs
+                              and sdf_occ_cons_start <= epoch < sdf_occ_cons_end
+                              and _occ_dec is not None)
                 for z_syn in z_list:
                     if do_cross:
                         pc_syn = _pc_dec(z_syn)
@@ -888,6 +933,8 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                                 cell_mult=sdf_occ_deadzone_cell_mult,
                                 margin_mult=sdf_occ_deadzone_margin_mult,
                                 detach_sdf=sdf_occ_deadzone_detach_sdf,
+                                target_space=sdf_occ_deadzone_target_space,
+                                logit_scale=sdf_occ_deadzone_logit_scale,
                             )
                         elif sdf_occ_cons_type == 'l2':
                             ms, _ = sdf_occ_l2_consistency(
@@ -925,7 +972,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             if manifold_cross_loss is not None:
                 loss = loss + manifold_cons_weight * lambda_consistency * manifold_cross_loss
             if manifold_sdf_occ_loss is not None:
-                loss = loss + manifold_cons_weight * sdf_occ_cons_weight * manifold_sdf_occ_loss
+                loss = loss + manifold_cons_weight * manifold_sdf_occ_weight * manifold_sdf_occ_loss
 
         loss_value = loss.item()
         if not math.isfinite(loss_value):
@@ -965,7 +1012,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                     manifold_cons_weight * lambda_consistency * manifold_cross_loss, latent)
             if manifold_sdf_occ_loss is not None:
                 grad_norms['manifold_sdf_occ_cons'] = _latent_grad_norm(
-                    manifold_cons_weight * sdf_occ_cons_weight * manifold_sdf_occ_loss, latent)
+                    manifold_cons_weight * manifold_sdf_occ_weight * manifold_sdf_occ_loss, latent)
 
         loss /= accum_iter
         loss_scaler(loss, optimizer, clip_grad=max_norm,
@@ -1123,8 +1170,11 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
 
         surface_enc = torch.cat([surface, surface_normals], dim=-1) if use_normals else surface
 
-        # Val split: points = near_points only [B, 1024, 3]
-        n_query    = points.shape[1]
+        # Val: points = cat(vol_points, near_points), each [B, sdf_size, 3].
+        # vol_points is uniform in the volume so |sdf_gt| spans the full range —
+        # exposes "all-positive" SDF collapse that near_points (|sdf_gt|≈0) miss.
+        n_query = points.shape[1]
+        n_vol   = n_query // 2
         if 'sdf' in active:
             points_all = torch.cat([points, surface.detach()], dim=1)
             outputs    = model(surface_enc, points_all, active=active)
@@ -1135,15 +1185,27 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
 
         if 'sdf' in active:
             output = outputs['o']
-            out_near, gt_near = output[:, :n_query], labels[:, :n_query]
+            out_vol,  gt_vol  = output[:, :n_vol],        labels[:, :n_vol]
+            out_near, gt_near = output[:, n_vol:n_query], labels[:, n_vol:n_query]
             if sdf_clamp is not None:
+                out_vol  = out_vol.clamp(-sdf_clamp, sdf_clamp)
+                gt_vol   = gt_vol.clamp(-sdf_clamp, sdf_clamp)
                 out_near = out_near.clamp(-sdf_clamp, sdf_clamp)
                 gt_near  = gt_near.clamp(-sdf_clamp, sdf_clamp)
+            loss_vol     = criterion(out_vol,  gt_vol)
             loss_near    = criterion(out_near, gt_near)
             loss_surface = output[:, n_query:].abs().mean()
             loss_value  += (10 * loss_near + loss_surface).item()
-            metric_logger.update(loss_near=loss_near.item(),
-                                 loss_surface=loss_surface.item())
+            # pred_neg_frac on vol queries: fraction of SDF queries the model
+            # predicts < 0. Healthy chairs ~0.03-0.05; "all positive" SDF
+            # collapse → ~0. Single scalar that catches collapses which
+            # loss_vol/loss_near/sign_err all miss (they saturate or average
+            # away because near-surface |gt|≈0 keeps L1 small either way).
+            pred_neg_frac = (output[:, :n_query] < 0).float().mean()
+            metric_logger.update(loss_vol=loss_vol.item(),
+                                 loss_near=loss_near.item(),
+                                 loss_surface=loss_surface.item(),
+                                 pred_neg_frac=pred_neg_frac.item())
 
             # Tail of per-point |SDF error| on near queries. L1 mean averages
             # catastrophic shapes away; p99/max expose them.
@@ -1259,6 +1321,10 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
         if 'loss_near' in stats:
             log_writer.add_scalar('val/loss_near',    stats['loss_near'],    epoch)
             log_writer.add_scalar('val/loss_surface', stats['loss_surface'], epoch)
+        if 'loss_vol' in stats:
+            log_writer.add_scalar('val/loss_vol', stats['loss_vol'], epoch)
+        if 'pred_neg_frac' in stats:
+            log_writer.add_scalar('val/pred_neg_frac', stats['pred_neg_frac'], epoch)
         if 'loss_chamfer' in stats:
             log_writer.add_scalar('val/loss_chamfer', stats['loss_chamfer'], epoch)
         if 'loss_occ' in stats:
