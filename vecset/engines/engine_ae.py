@@ -449,6 +449,156 @@ def sdf_occ_l2_consistency(model, latent, occ_out, resolution=64,
     return loss, sdf_pred.detach().abs().mean()
 
 
+def sdf_occ_pairwise_monotonic_consistency(
+        model, latent, occ_logits, sdf_grid_gt=None,
+        use_gt_sdf=True, n_pairs=4096, margin=0.0,
+        drop_eps_ds=1e-3, frac_inside=0.5, block_size=8192,
+        detach_sdf=True, softsign_sharpness=0.0,
+        target_space='logit'):
+    """Pairwise rank-monotonicity hinge between occ logit and SDF.
+
+    For two voxel centres on the same side of the surface, the SDF ordering
+    must agree with the (negated) occ-logit ordering: deeper inside ⇒ S smaller
+    (more negative) ⇒ ℓ larger. Symmetric for outside. With Δs = s_b − s_a and
+    Δℓ = ℓ_b − ℓ_a, consistent ⇔ Δs · Δℓ ≤ 0; loss is
+
+        loss = mean( ReLU( sign(Δs) * Δℓ + margin ) )
+
+    over `n_pairs` same-side pairs per shape (split frac_inside / 1−frac_inside
+    between inside-only and outside-only pairs). Tie pairs (|Δs| ≤ drop_eps_ds)
+    are masked out.
+
+    Source of S
+    -----------
+    `use_gt_sdf=True`  → sdf_grid_gt: [B, R, R, R] used directly (preferred when
+                        GT is available; cleanest signal).
+    `use_gt_sdf=False` → predicted SDF from sdf_decoder at voxel centres.
+                        With `detach_sdf=True` (default), SDF is a frozen
+                        teacher and only occ receives gradient — same gradient
+                        topology as the GT path, just with predicted ranking
+                        targets. With `detach_sdf=False` AND
+                        `softsign_sharpness>0`, gradient flows back to SDF too
+                        via `tanh(k·ds)` (a differentiable sign surrogate);
+                        with hard `sign(ds)`, ds-gradient is identically zero
+                        and the detach is irrelevant.
+
+    Returns
+    -------
+    loss:    scalar (or None if no valid pairs in the batch)
+    abs_dl:  mean |Δℓ| over valid pairs (for monitoring; detached)
+    """
+    B = latent.shape[0]
+    device = latent.device
+    R = occ_logits.shape[-1]
+    N = R ** 3
+
+    # In logit-space, |Δℓ| is unbounded and grows with BCE-driven logit
+    # confidence (std ≈ 2 at ep100), which makes the hinge gradient O(10×)
+    # bigger than BCE itself at activation. Probability-space (Δp = σ(ℓ_b) −
+    # σ(ℓ_a)) is naturally bounded in [-1, 1] and gives a scale-invariant
+    # ranking signal. See `notes/sdf_occ_monotonic_grad_probe.md`.
+    if target_space == 'prob':
+        occ_score_flat = torch.sigmoid(occ_logits.squeeze(1).reshape(B, -1))
+    elif target_space == 'logit':
+        occ_score_flat = occ_logits.squeeze(1).reshape(B, -1)
+    else:
+        raise ValueError(f"target_space must be 'logit' or 'prob', got {target_space!r}")
+    occ_logit_flat = occ_score_flat                              # [B, N]
+
+    # ── 1) Build a *detached* full-grid SDF for side classification. ─────────
+    # The side mask is always detached anyway, so for the predicted-SDF case
+    # we run the decoder under no_grad regardless of detach_sdf. The grad path
+    # (when detach_sdf=False) is reattached in step 3 below by re-querying
+    # only the sampled pair coordinates — which is mathematically identical
+    # to running the full grid with grad and then gathering, but uses ~32×
+    # less SDF-decoder activation memory (8k pair points vs 262k grid points).
+    sdf_decoder = model.module.sdf_decoder if hasattr(model, 'module') else model.sdf_decoder
+    if use_gt_sdf:
+        if sdf_grid_gt is None or sdf_grid_gt.numel() == 0:
+            zero = torch.zeros((), device=device)
+            return zero, zero
+        sdf_full_detached = sdf_grid_gt.reshape(B, -1).detach()   # [B, N]
+        voxel_centers = None  # not needed
+    else:
+        coords = torch.linspace(-1.0, 1.0, R, device=device)
+        xx, yy, zz = torch.meshgrid(coords, coords, coords, indexing='ij')
+        voxel_centers = torch.stack([xx, yy, zz], dim=-1).reshape(-1, 3)  # [N, 3]
+        pts = voxel_centers.unsqueeze(0).expand(B, -1, -1)
+        chunks = []
+        with torch.no_grad():
+            for i in range(0, N, block_size):
+                chunks.append(sdf_decoder(latent, pts[:, i:i + block_size]))
+        sdf_full_detached = torch.cat(chunks, dim=1).detach()    # [B, N]
+
+    # ── 2) Side-classification mask (always detached). ───────────────────────
+    inside_mask  = (sdf_full_detached < 0).float()
+    outside_mask = 1.0 - inside_mask
+
+    n_in_half  = int(round(n_pairs * frac_inside))
+    n_out_half = n_pairs - n_in_half
+
+    # Whether we need to reattach SDF gradient by re-querying the decoder.
+    needs_sdf_grad = (not use_gt_sdf) and (not detach_sdf)
+
+    pieces, abs_dl_pieces = [], []
+    valid_total = torch.zeros((), device=device)
+
+    for mask, n in [(inside_mask, n_in_half), (outside_mask, n_out_half)]:
+        if n <= 0:
+            continue
+        # Per-shape validity: need ≥ 2 voxels on this side. Patch zero-mass rows
+        # to uniform and gate them out via valid_shape so multinomial doesn't error.
+        row_count   = mask.sum(dim=1)
+        bad_rows    = row_count < 2
+        w           = mask.clone()
+        if bad_rows.any():
+            w[bad_rows] = 1.0
+        idx_a = torch.multinomial(w, n, replacement=True)        # [B, n]
+        idx_b = torch.multinomial(w, n, replacement=True)
+        valid_shape = (~bad_rows).unsqueeze(1).expand(-1, n)
+
+        # ── 3) Get s_a, s_b. Either gather from detached grid (no-grad path)
+        # or re-query the SDF decoder on just the sampled coords with grad. ─
+        if needs_sdf_grad:
+            # Gather coords for the 2n sampled voxels and re-run SDF with grad.
+            # voxel_centers: [N, 3]; idx_a/idx_b: [B, n] → [B, n, 3]
+            coords_a = voxel_centers[idx_a.reshape(-1)].reshape(B, n, 3)
+            coords_b = voxel_centers[idx_b.reshape(-1)].reshape(B, n, 3)
+            s_a = sdf_decoder(latent, coords_a)                  # [B, n], grad on
+            s_b = sdf_decoder(latent, coords_b)
+        else:
+            s_a = sdf_full_detached.gather(1, idx_a)
+            s_b = sdf_full_detached.gather(1, idx_b)
+        l_a = occ_logit_flat.gather(1, idx_a)
+        l_b = occ_logit_flat.gather(1, idx_b)
+
+        ds = s_b - s_a                                            # may carry SDF grad
+        dl = l_b - l_a                                            # carries occ-logit grad
+        valid_tie = ds.detach().abs() > drop_eps_ds
+        valid     = valid_shape & valid_tie
+
+        if softsign_sharpness > 0:
+            # Differentiable surrogate for sign(ds): tanh(k·ds). With k=10 and
+            # |ds| > 0.1 the surrogate is within 1% of hard sign, but it carries
+            # gradient w.r.t. ds — required when detach_sdf=False to actually
+            # train the SDF head through this loss.
+            sign_ds = torch.tanh(softsign_sharpness * ds)
+        else:
+            sign_ds = torch.sign(ds.detach())
+        raw     = F.relu(sign_ds * dl + margin) * valid.float()
+        pieces.append(raw.sum())
+        abs_dl_pieces.append((dl.detach().abs() * valid.float()).sum())
+        valid_total = valid_total + valid.float().sum()
+
+    if valid_total.item() <= 0:
+        zero = torch.zeros((), device=device)
+        return zero, zero
+    denom = valid_total.clamp_min(1.0)
+    loss   = sum(pieces) / denom
+    abs_dl = sum(abs_dl_pieces) / denom
+    return loss, abs_dl
+
+
 def cross_decoder_consistency(model, latent, pc_pred, lambda_normal,
                               n_subsample=1024, bidirectional=False):
     """Cross-decoder consistency: SDF=0 at PC-predicted points (+ normal align).
@@ -712,8 +862,29 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     sdf_occ_l2_n_samples  = getattr(args.decoder, 'sdf_occ_l2_n_samples', 4096)
     sdf_occ_l2_clamp      = getattr(args.decoder, 'sdf_occ_l2_clamp', occ_sdf_clamp)
     sdf_occ_l2_detach_sdf = getattr(args.decoder, 'sdf_occ_l2_detach_sdf', False)
+    # Pairwise-monotonic-type consistency (rank hinge between occ logit and SDF)
+    sdf_occ_pairwise_use_gt_sdf  = getattr(args.decoder, 'sdf_occ_pairwise_use_gt_sdf', True)
+    sdf_occ_pairwise_n_pairs     = getattr(args.decoder, 'sdf_occ_pairwise_n_pairs', 4096)
+    sdf_occ_pairwise_margin      = getattr(args.decoder, 'sdf_occ_pairwise_margin', 0.0)
+    sdf_occ_pairwise_drop_eps_ds = getattr(args.decoder, 'sdf_occ_pairwise_drop_eps_ds', 1e-3)
+    sdf_occ_pairwise_frac_inside = getattr(args.decoder, 'sdf_occ_pairwise_frac_inside', 0.5)
+    sdf_occ_pairwise_detach_sdf  = getattr(args.decoder, 'sdf_occ_pairwise_detach_sdf', True)
+    sdf_occ_pairwise_softsign_sharpness = getattr(args.decoder, 'sdf_occ_pairwise_softsign_sharpness', 0.0)
+    sdf_occ_pairwise_target_space = getattr(args.decoder, 'sdf_occ_pairwise_target_space', 'logit')
     use_sdf_occ_cons = (use_occ and 'sdf' in active and 'occ' in active
                         and sdf_occ_cons_start <= epoch < sdf_occ_cons_end)
+    # ConvONet tri-plane head (parallel branch). Flag is on cfg.decoder.convonet.enabled.
+    cn_cfg = getattr(args.decoder, 'convonet', None)
+    use_convonet = bool(cn_cfg is not None and getattr(cn_cfg, 'enabled', False))
+    lambda_convonet_occ = float(getattr(cn_cfg, 'lambda_occ', 1.0)) if use_convonet else 0.0
+    if use_convonet:
+        active.add('convonet')
+        if use_sdf_occ_cons:
+            raise ValueError(
+                "use_convonet=True is incompatible with sdf_occ_consistency "
+                "for now — the consistency machinery operates on the DCGAN "
+                "occ decoder, not the ConvONet head. Disable one or the other.")
+    convonet_criterion = torch.nn.BCEWithLogitsLoss() if use_convonet else None
     alpha = None
     if use_sdf_occ_cons and sdf_occ_cons_type == 'chamfer':
         epochs_since = epoch - sdf_occ_cons_start
@@ -751,7 +922,8 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     if log_writer is not None:
         print('log_dir: {}'.format(log_writer.log_dir))
 
-    for data_iter_step, (points, labels, surface, gt_pc, surface_normals, gt_normals, _, _, occ_gt_grid, sdf_gt_grid) in enumerate(
+    for data_iter_step, (points, labels, surface, gt_pc, surface_normals, gt_normals, _, _, occ_gt_grid, sdf_gt_grid,
+                          convonet_inputs, convonet_queries, convonet_labels) in enumerate(
             metric_logger.log_every(data_loader, print_freq, header)):
 
         if data_iter_step % accum_iter == 0:
@@ -766,11 +938,21 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
         gt_normals      = gt_normals.to(device, non_blocking=True)
         if use_occ:
             occ_gt_grid = occ_gt_grid.to(device, non_blocking=True)
-            if (occ_is_sdf or sdf_occ_cons_type == 'l2') and sdf_gt_grid.numel() > 0:
+            if (occ_is_sdf or sdf_occ_cons_type == 'l2'
+                or (sdf_occ_cons_type == 'monotonic' and sdf_occ_pairwise_use_gt_sdf)
+                ) and sdf_gt_grid.numel() > 0:
                 sdf_gt_grid = sdf_gt_grid.to(device, non_blocking=True)
+        if use_convonet:
+            convonet_inputs  = convonet_inputs.to(device, non_blocking=True)
+            convonet_queries = convonet_queries.to(device, non_blocking=True)
+            convonet_labels  = convonet_labels.to(device, non_blocking=True)
 
         # Build encoder input: xyz only, or xyz+normals (surfels)
         surface_enc = torch.cat([surface, surface_normals], dim=-1) if use_normals else surface
+
+        cn_kwargs = (dict(convonet_inputs=convonet_inputs,
+                          convonet_queries=convonet_queries)
+                     if use_convonet else {})
 
         with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=False):
 
@@ -779,7 +961,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                     points = points.requires_grad_(True)
                 points_all, surface_for_norm = _build_sdf_inputs(
                     points, surface, use_eikonal, use_consistency, use_normals)
-                outputs    = model(surface_enc, points_all, active=active)
+                outputs    = model(surface_enc, points_all, active=active, **cn_kwargs)
                 sdf_losses = _compute_sdf_losses(
                     outputs['o'], labels, points,
                     n_query=points.shape[1], n_surf=surface.shape[1], n_vol=n_vol,
@@ -792,7 +974,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                     use_normals=use_normals,
                 )
             else:
-                outputs = model(surface_enc, queries=None, active=active)
+                outputs = model(surface_enc, queries=None, active=active, **cn_kwargs)
                 sdf_losses = {}
 
             if 'pc' in active:
@@ -807,6 +989,18 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                     loss_chamfer = chamfer_loss(pc_pred[:, :, :3], gt_pc)
                     loss_normal_pc = None
                     loss_pc = loss_chamfer
+
+            loss_convonet = None
+            convonet_iou  = None
+            if use_convonet and 'convonet_logits' in outputs:
+                cn_logits = outputs['convonet_logits']     # [B, Q]
+                loss_convonet = convonet_criterion(cn_logits, convonet_labels)
+                with torch.no_grad():
+                    pred_cn = cn_logits > 0
+                    gt_cn   = convonet_labels > 0.5
+                    inter = (pred_cn & gt_cn).float().sum(dim=1)
+                    union = (pred_cn | gt_cn).float().sum(dim=1)
+                    convonet_iou = (inter / union.clamp(min=1)).mean().item()
 
             loss_occ = None
             if 'occ' in active and use_occ and 'occ' in outputs:
@@ -865,6 +1059,19 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                         n_samples=sdf_occ_l2_n_samples,
                         sdf_clamp=sdf_occ_l2_clamp,
                         detach_sdf=sdf_occ_l2_detach_sdf,
+                    )
+                elif sdf_occ_cons_type == 'monotonic':
+                    sdf_occ_cons_loss, sdf_occ_pseudo_mean = sdf_occ_pairwise_monotonic_consistency(
+                        model, outputs['latent'], occ_log,
+                        sdf_grid_gt=(sdf_gt_grid if sdf_occ_pairwise_use_gt_sdf else None),
+                        use_gt_sdf=sdf_occ_pairwise_use_gt_sdf,
+                        n_pairs=sdf_occ_pairwise_n_pairs,
+                        margin=sdf_occ_pairwise_margin,
+                        drop_eps_ds=sdf_occ_pairwise_drop_eps_ds,
+                        frac_inside=sdf_occ_pairwise_frac_inside,
+                        detach_sdf=sdf_occ_pairwise_detach_sdf,
+                        softsign_sharpness=sdf_occ_pairwise_softsign_sharpness,
+                        target_space=sdf_occ_pairwise_target_space,
                     )
                 else:  # 'chamfer' (default)
                     _R = getattr(args.decoder, 'voxel_resolution', 64)
@@ -944,6 +1151,20 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                                 sdf_clamp=sdf_occ_l2_clamp,
                                 detach_sdf=sdf_occ_l2_detach_sdf,
                             )
+                        elif sdf_occ_cons_type == 'monotonic':
+                            # Manifold has no GT SDF; force predicted-SDF source.
+                            ms, _ = sdf_occ_pairwise_monotonic_consistency(
+                                model, z_syn, occ_syn,
+                                sdf_grid_gt=None,
+                                use_gt_sdf=False,
+                                n_pairs=sdf_occ_pairwise_n_pairs,
+                                margin=sdf_occ_pairwise_margin,
+                                drop_eps_ds=sdf_occ_pairwise_drop_eps_ds,
+                                frac_inside=sdf_occ_pairwise_frac_inside,
+                                detach_sdf=sdf_occ_pairwise_detach_sdf,
+                                softsign_sharpness=sdf_occ_pairwise_softsign_sharpness,
+                                target_space=sdf_occ_pairwise_target_space,
+                            )
                         else:  # 'chamfer'
                             _R = getattr(args.decoder, 'voxel_resolution', 64)
                             ms, _ = sdf_occ_consistency(
@@ -965,6 +1186,9 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                 loss = loss_pc if loss is None else loss + lambda_pc * loss_pc
             if loss_occ is not None:
                 loss = lambda_occ * loss_occ if loss is None else loss + lambda_occ * loss_occ
+            if loss_convonet is not None:
+                loss = (lambda_convonet_occ * loss_convonet if loss is None
+                        else loss + lambda_convonet_occ * loss_convonet)
             if cross_consistency_loss is not None:
                 loss = loss + lambda_consistency * cross_consistency_loss
             if sdf_occ_cons_loss is not None:
@@ -1043,6 +1267,9 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                                  loss_cross_norm_align=cross_norm_align.item())
         if loss_occ is not None:
             metric_logger.update(loss_occ=loss_occ.item())
+        if loss_convonet is not None:
+            metric_logger.update(loss_convonet_occ=loss_convonet.item(),
+                                 convonet_iou=convonet_iou)
         if sdf_occ_cons_loss is not None:
             metric_logger.update(loss_sdf_occ_cons=sdf_occ_cons_loss.item(),
                                  sdf_occ_pseudo_mean=sdf_occ_pseudo_mean.item())
@@ -1135,6 +1362,11 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     occ_sdf_clamp = getattr(args.decoder, 'occ_sdf_clamp', sdf_clamp)
     occ_criterion = (torch.nn.BCEWithLogitsLoss()
                      if use_occ and occ_loss_type == 'bce' else None)
+    cn_cfg = getattr(args.decoder, 'convonet', None)
+    use_convonet = bool(cn_cfg is not None and getattr(cn_cfg, 'enabled', False))
+    if use_convonet:
+        active.add('convonet')
+    convonet_criterion = torch.nn.BCEWithLogitsLoss() if use_convonet else None
 
     # Sign-error band: points with min_eps < |gt_sdf| < eps are the ones MC cares about.
     # Excluding the inner |gt_sdf| < min_eps zone matters because near_points are
@@ -1154,7 +1386,8 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     # Per-point |SDF error| tail. Accumulated on CPU as float32 — ~2MB for 413x1024 points.
     near_err_chunks = []
 
-    for points, labels, surface, gt_pc, surface_normals, gt_normals, _, _, occ_gt_grid, sdf_gt_grid in metric_logger.log_every(
+    for (points, labels, surface, gt_pc, surface_normals, gt_normals, _, _, occ_gt_grid, sdf_gt_grid,
+         convonet_inputs, convonet_queries, convonet_labels) in metric_logger.log_every(
             data_loader, print_freq, header):
 
         points          = points.to(device, non_blocking=True)
@@ -1167,8 +1400,16 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             occ_gt_grid = occ_gt_grid.to(device, non_blocking=True)
             if occ_is_sdf and sdf_gt_grid.numel() > 0:
                 sdf_gt_grid = sdf_gt_grid.to(device, non_blocking=True)
+        if use_convonet:
+            convonet_inputs  = convonet_inputs.to(device, non_blocking=True)
+            convonet_queries = convonet_queries.to(device, non_blocking=True)
+            convonet_labels  = convonet_labels.to(device, non_blocking=True)
 
         surface_enc = torch.cat([surface, surface_normals], dim=-1) if use_normals else surface
+
+        cn_kwargs = (dict(convonet_inputs=convonet_inputs,
+                          convonet_queries=convonet_queries)
+                     if use_convonet else {})
 
         # Val: points = cat(vol_points, near_points), each [B, sdf_size, 3].
         # vol_points is uniform in the volume so |sdf_gt| spans the full range —
@@ -1177,9 +1418,9 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
         n_vol   = n_query // 2
         if 'sdf' in active:
             points_all = torch.cat([points, surface.detach()], dim=1)
-            outputs    = model(surface_enc, points_all, active=active)
+            outputs    = model(surface_enc, points_all, active=active, **cn_kwargs)
         else:
-            outputs    = model(surface_enc, queries=None, active=active)
+            outputs    = model(surface_enc, queries=None, active=active, **cn_kwargs)
 
         loss_value = 0.0
 
@@ -1265,6 +1506,17 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                 iou = (inter / union.clamp(min=1)).mean().item()
             metric_logger.update(occ_iou=iou)
 
+        if use_convonet and 'convonet_logits' in outputs:
+            cn_logits = outputs['convonet_logits']
+            loss_cn = convonet_criterion(cn_logits, convonet_labels).item()
+            with torch.no_grad():
+                pred_cn = cn_logits > 0
+                gt_cn   = convonet_labels > 0.5
+                inter = (pred_cn & gt_cn).float().sum(dim=1)
+                union = (pred_cn | gt_cn).float().sum(dim=1)
+                cn_iou = (inter / union.clamp(min=1)).mean().item()
+            metric_logger.update(loss_convonet_occ=loss_cn, convonet_iou=cn_iou)
+
         # Stash a few (latent, gt_surface) slices for the post-loop MC pass.
         if do_mc and len(mc_cache) < mc_n_shapes and 'latent' in outputs:
             lat = outputs['latent'].detach()
@@ -1331,6 +1583,10 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             log_writer.add_scalar('val/loss_occ', stats['loss_occ'], epoch)
         if 'occ_iou' in stats:
             log_writer.add_scalar('val/occ_iou', stats['occ_iou'], epoch)
+        if 'loss_convonet_occ' in stats:
+            log_writer.add_scalar('val/loss_convonet_occ', stats['loss_convonet_occ'], epoch)
+        if 'convonet_iou' in stats:
+            log_writer.add_scalar('val/convonet_iou', stats['convonet_iou'], epoch)
         if 'sdf_sign_err' in stats:
             log_writer.add_scalar('val/sdf_sign_err', stats['sdf_sign_err'], epoch)
         if 'loss_near_p99' in stats:
