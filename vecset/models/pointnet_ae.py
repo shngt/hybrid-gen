@@ -11,6 +11,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .convonet import ConvONetTriplane
+
 
 # ── PointNet Encoder ──────────────────────────────────────────────────────────
 
@@ -430,6 +432,21 @@ class PointNetAutoEncoder(nn.Module):
         occ_decoder_type: str = 'none',
         # Decoder-specific latent projections (Intervention A)
         use_dec_projections: bool = False,
+        # ConvONet tri-plane occupancy head (parallel branch with its own encoder)
+        use_convonet: bool = False,
+        convonet_c_dim: int = 32,
+        convonet_plane_resolution: int = 64,
+        convonet_encoder_hidden_dim: int = 32,
+        convonet_encoder_n_blocks: int = 5,
+        convonet_unet_depth: int = 4,
+        convonet_unet_start_filts: int = 32,
+        convonet_unet_merge_mode: str = 'concat',
+        convonet_decoder_hidden_size: int = 32,
+        convonet_decoder_n_blocks: int = 5,
+        convonet_decoder_sample_mode: str = 'bilinear',
+        convonet_padding: float = 0.1,
+        convonet_coord_scale: float = 0.5,
+        convonet_scatter_type: str = 'max',
     ):
         super().__init__()
         in_channels  = 6 if use_normals else 3
@@ -480,20 +497,56 @@ class PointNetAutoEncoder(nn.Module):
         else:
             self.proj_sdf = self.proj_pc = self.proj_occ = None
 
+        # ConvONet tri-plane head — parallel branch (its own LocalPoolPointnet
+        # encoder + 2D U-Nets + LocalDecoder). Not connected to the shared
+        # PointNet latent for now; bridging is deferred to a follow-up PR.
+        self.use_convonet = use_convonet
+        if use_convonet:
+            self.convonet = ConvONetTriplane(
+                c_dim=convonet_c_dim,
+                plane_resolution=convonet_plane_resolution,
+                encoder_hidden_dim=convonet_encoder_hidden_dim,
+                encoder_n_blocks=convonet_encoder_n_blocks,
+                unet_depth=convonet_unet_depth,
+                unet_start_filts=convonet_unet_start_filts,
+                unet_merge_mode=convonet_unet_merge_mode,
+                decoder_hidden_size=convonet_decoder_hidden_size,
+                decoder_n_blocks=convonet_decoder_n_blocks,
+                decoder_sample_mode=convonet_decoder_sample_mode,
+                padding=convonet_padding,
+                coord_scale=convonet_coord_scale,
+                scatter_type=convonet_scatter_type,
+            )
+        else:
+            self.convonet = None
+
     def forward(self, pc: torch.Tensor, queries: torch.Tensor = None,
-                block_size: int = 100000, active=None) -> dict:
+                block_size: int = 100000, active=None,
+                convonet_inputs: torch.Tensor = None,
+                convonet_queries: torch.Tensor = None) -> dict:
         """
         active: iterable of decoder names to run. None runs all available.
-                Supported keys: 'sdf', 'pc', 'occ'. Inactive decoders are
-                skipped entirely (no forward, no activations).
+                Supported keys: 'sdf', 'pc', 'occ', 'convonet'. Inactive
+                decoders are skipped entirely (no forward, no activations).
+
+        ConvONet branch is parallel: it uses its own encoder on
+        `convonet_inputs` and queries `convonet_queries`. The shared PointNet
+        encoder forward is skipped if only 'convonet' is active.
         """
         if active is None:
             active = {'sdf', 'pc', 'occ'}
+            if self.use_convonet:
+                active.add('convonet')
         else:
             active = set(active)
 
-        latent = self.encoder(pc)
-        result = {'latent': latent}
+        result = {}
+
+        # Shared PointNet encoder is only needed for sdf/pc/occ branches.
+        need_shared_latent = bool(active & {'sdf', 'pc', 'occ'})
+        if need_shared_latent:
+            latent = self.encoder(pc)
+            result['latent'] = latent
 
         if 'sdf' in active:
             if queries is None:
@@ -516,6 +569,14 @@ class PointNetAutoEncoder(nn.Module):
             z_occ = self.proj_occ(latent) if self.proj_occ is not None else latent
             result['occ'] = self.occ_decoder(z_occ)
 
+        if 'convonet' in active and self.convonet is not None:
+            if convonet_inputs is None or convonet_queries is None:
+                raise ValueError(
+                    "convonet_inputs and convonet_queries must be provided "
+                    "when 'convonet' is active")
+            result['convonet_logits'] = self.convonet(
+                convonet_inputs, convonet_queries)
+
         return result
 
 
@@ -527,7 +588,18 @@ def pointnet_deepsdf(pc_size=8192, num_pc_points=8192, use_checkpoint=False,
                      sdf_dropout=0.2, sdf_skip_layer=4, pc_hidden_dim=256,
                      voxel_resolution=0, voxel_base_channels=256,
                      voxel_bottleneck_channels=4,
-                     occ_decoder_type='none', use_dec_projections=False):
+                     occ_decoder_type='none', use_dec_projections=False,
+                     use_convonet=False, convonet_c_dim=32,
+                     convonet_plane_resolution=64,
+                     convonet_encoder_hidden_dim=32,
+                     convonet_encoder_n_blocks=5,
+                     convonet_unet_depth=4, convonet_unet_start_filts=32,
+                     convonet_unet_merge_mode='concat',
+                     convonet_decoder_hidden_size=32,
+                     convonet_decoder_n_blocks=5,
+                     convonet_decoder_sample_mode='bilinear',
+                     convonet_padding=0.1, convonet_coord_scale=0.5,
+                     convonet_scatter_type='max'):
     """Fully configurable PointNet + DeepSDF autoencoder."""
     return PointNetAutoEncoder(
         latent_dim=latent_dim, enc_dims=tuple(enc_dims),
@@ -540,4 +612,18 @@ def pointnet_deepsdf(pc_size=8192, num_pc_points=8192, use_checkpoint=False,
         voxel_bottleneck_channels=voxel_bottleneck_channels,
         occ_decoder_type=occ_decoder_type,
         use_dec_projections=use_dec_projections,
+        use_convonet=use_convonet,
+        convonet_c_dim=convonet_c_dim,
+        convonet_plane_resolution=convonet_plane_resolution,
+        convonet_encoder_hidden_dim=convonet_encoder_hidden_dim,
+        convonet_encoder_n_blocks=convonet_encoder_n_blocks,
+        convonet_unet_depth=convonet_unet_depth,
+        convonet_unet_start_filts=convonet_unet_start_filts,
+        convonet_unet_merge_mode=convonet_unet_merge_mode,
+        convonet_decoder_hidden_size=convonet_decoder_hidden_size,
+        convonet_decoder_n_blocks=convonet_decoder_n_blocks,
+        convonet_decoder_sample_mode=convonet_decoder_sample_mode,
+        convonet_padding=convonet_padding,
+        convonet_coord_scale=convonet_coord_scale,
+        convonet_scatter_type=convonet_scatter_type,
     )

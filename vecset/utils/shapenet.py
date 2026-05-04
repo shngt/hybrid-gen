@@ -6,6 +6,7 @@ import csv
 import numpy as np
 import torch
 from torch.utils import data
+from scipy.ndimage import map_coordinates
 
 
 class ShapeNet(data.Dataset):
@@ -23,6 +24,20 @@ class ShapeNet(data.Dataset):
         augment=True,
         occ_resolution=0,
         categories=None,
+        # ── ConvONet on-the-fly query-point sampling ─────────────────────────
+        # When `convonet_mode=True`, __getitem__ appends three more tensors:
+        #   convonet_inputs       (Nin, 3)   — surface points + Gaussian noise
+        #   convonet_query_points (Nq, 3)    — uniform in [-extent, extent]^3
+        #   convonet_occ_labels   (Nq,)      — sign of trilinear-interp sdf_grid_64
+        # Labels are derived from `sdf_grid_64` via trilinear interpolation
+        # (NOT from a watertight mesh) — known source of label noise near the
+        # surface, since interpolating across the sign boundary blurs labels.
+        # See CLAUDE.md "ConvONet integration" for the trade-off.
+        convonet_mode=False,
+        convonet_n_input=3000,
+        convonet_input_noise=0.005,
+        convonet_n_query=2048,
+        convonet_query_extent=1.0,
     ):
         self.surface_size = surface_size
         self.gt_pc_size = gt_pc_size
@@ -36,6 +51,17 @@ class ShapeNet(data.Dataset):
         self.occ_resolution = occ_resolution
         self.occ_key = f'occ_grid_{occ_resolution}' if occ_resolution > 0 else None
         self.sdf_grid_key = f'sdf_grid_{occ_resolution}' if occ_resolution > 0 else None
+
+        self.convonet_mode = convonet_mode
+        self.convonet_n_input = convonet_n_input
+        self.convonet_input_noise = convonet_input_noise
+        self.convonet_n_query = convonet_n_query
+        self.convonet_query_extent = convonet_query_extent
+        # ConvONet labels come from trilinear-interp of sdf_grid_R; force-load
+        # sdf_grid_64 if the user enables convonet_mode but didn't request it
+        # via occ_resolution.
+        if self.convonet_mode and self.sdf_grid_key is None:
+            self.sdf_grid_key = 'sdf_grid_64'
 
         if csv_path is None:
             csv_path = os.path.join(dataset_folder, f'shapenet_{split}.csv')
@@ -73,6 +99,11 @@ class ShapeNet(data.Dataset):
             sdf_grid         = d[self.sdf_grid_key] if self.sdf_grid_key and self.sdf_grid_key in d.files else None
 
         rng = np.random.default_rng()
+
+        # Hold raw numpy refs for ConvONet sampling (the rest of this method
+        # rebinds `surface` to a torch tensor with `surface_size` points).
+        surface_raw_np  = surface
+        sdf_grid_raw_np = sdf_grid
         if self.surface_sampling:
             ind = rng.choice(surface.shape[0], self.surface_size, replace=False)
             surface_enc     = surface[ind]
@@ -189,4 +220,63 @@ class ShapeNet(data.Dataset):
         occ_grid_t = torch.from_numpy(occ_grid).float() if occ_grid is not None else torch.empty(0)
         sdf_grid_t = torch.from_numpy(sdf_grid).float() if sdf_grid is not None else torch.empty(0)
 
-        return points, sdf, surface, gt_pc, surface_normals, gt_normals, label, npz_path, occ_grid_t, sdf_grid_t
+        # ── ConvONet on-the-fly inputs / queries / labels ────────────────────
+        # Always emit these slots so DataLoader collation has a stable schema.
+        # Empty tensors when convonet_mode=False; engine ignores them.
+        # NOTE: the existing `augment` path applies a small random rotation to
+        # `surface`/`points` but NOT to occ_grid/sdf_grid (rotating the grid
+        # would require resampling). Since labels here come from sdf_grid, a
+        # rotation would break the input/label frame match. We therefore
+        # require `augment=False` in convonet_mode (the ConvONet repo trains
+        # without augmentation, so this matches the reference setup).
+        if self.convonet_mode:
+            if self.augment and self.split == 'train':
+                raise ValueError(
+                    'ShapeNet: convonet_mode=True is incompatible with '
+                    'augment=True (rotation breaks sdf_grid label frame).')
+
+            # Inputs: subsample raw surface to N_in points and add Gaussian noise.
+            n_avail = surface_raw_np.shape[0]
+            in_ind = rng.choice(n_avail, self.convonet_n_input,
+                                replace=n_avail < self.convonet_n_input)
+            convonet_inputs = surface_raw_np[in_ind].astype(np.float32)
+            if self.convonet_input_noise > 0:
+                convonet_inputs = convonet_inputs + rng.normal(
+                    scale=self.convonet_input_noise, size=convonet_inputs.shape
+                ).astype(np.float32)
+
+            # Uniform query points in [-extent, extent]^3.
+            q_ext = float(self.convonet_query_extent)
+            convonet_queries = (rng.random((self.convonet_n_query, 3)).astype(np.float32)
+                                * 2.0 - 1.0) * q_ext
+
+            # Labels via trilinear interp of sdf_grid_R. Voxel center mapping:
+            #   voxel i has world coord (2i+1)/R - 1, so continuous voxel-index
+            #   coord for query q is i_cont = (q + 1) * R / 2 - 0.5.
+            # CAVEAT: interpolating across the sign boundary blurs labels near
+            # the surface (interp(+0.01, -0.01) = 0 → label depends on the
+            # rounding direction). Acceptable for a tri-plane sanity check;
+            # for cleaner labels switch to NN-lookup on occ_grid_128 (knob
+            # left for follow-up).
+            if sdf_grid_raw_np is not None:
+                R = sdf_grid_raw_np.shape[0]
+                idx_cont = (convonet_queries + 1.0) * R / 2.0 - 0.5
+                # map_coordinates expects (3, M) ordered (axis0, axis1, axis2)
+                # and our sdf_grid is stored with axes (x, y, z) — matches.
+                sdf_at_q = map_coordinates(sdf_grid_raw_np, idx_cont.T,
+                                           order=1, mode='nearest')
+                convonet_labels = (sdf_at_q < 0.0).astype(np.float32)
+            else:
+                convonet_labels = np.zeros(self.convonet_n_query, dtype=np.float32)
+
+            convonet_inputs_t = torch.from_numpy(convonet_inputs)
+            convonet_queries_t = torch.from_numpy(convonet_queries)
+            convonet_labels_t = torch.from_numpy(convonet_labels)
+        else:
+            convonet_inputs_t = torch.empty(0)
+            convonet_queries_t = torch.empty(0)
+            convonet_labels_t = torch.empty(0)
+
+        return (points, sdf, surface, gt_pc, surface_normals, gt_normals,
+                label, npz_path, occ_grid_t, sdf_grid_t,
+                convonet_inputs_t, convonet_queries_t, convonet_labels_t)

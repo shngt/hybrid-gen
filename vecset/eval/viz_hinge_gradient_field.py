@@ -165,7 +165,7 @@ def main():
 
     for si in range(min(args.n_shapes, len(ds))):
         (points, labels, surface, gt_pc, surface_normals, gt_normals,
-         _, npz_path, _, sdf_gt_grid) = ds[si]
+         _, npz_path, _, sdf_gt_grid, *_) = ds[si]
 
         shape_id = os.path.splitext(os.path.basename(str(npz_path)))[0]
         shape_dir = os.path.join(out_root, f"shape{si:02d}_{shape_id}")

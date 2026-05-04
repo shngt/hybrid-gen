@@ -157,7 +157,7 @@ def main():
         n_done += 1
 
         (points, labels, surface, gt_pc, surface_normals, gt_normals, _, _,
-         occ_gt_grid, sdf_gt_grid) = batch
+         occ_gt_grid, sdf_gt_grid, *_) = batch
         surface = surface.to(device, non_blocking=True)
         surface_normals = surface_normals.to(device, non_blocking=True)
         if sdf_gt_grid is None or sdf_gt_grid.numel() == 0:

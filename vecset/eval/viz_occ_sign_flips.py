@@ -170,7 +170,7 @@ def main():
 
     for si in shape_idxs:
         (points, labels, surface, gt_pc, surface_normals, gt_normals,
-         _, npz_path, _, sdf_gt_grid) = ds[si]
+         _, npz_path, _, sdf_gt_grid, *_) = ds[si]
         if sdf_gt_grid.numel() == 0:
             print(f"[viz] shape {si}: no sdf_grid_64, skipping"); continue
 

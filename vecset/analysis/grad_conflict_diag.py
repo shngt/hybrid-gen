@@ -195,7 +195,7 @@ def main():
         if batch_idx >= n_batches:
             break
 
-        points, labels, surface, gt_pc, surface_normals, gt_normals, _, _, occ_gt_grid, sdf_gt_grid = batch
+        points, labels, surface, gt_pc, surface_normals, gt_normals, _, _, occ_gt_grid, sdf_gt_grid, *_ = batch
 
         points          = points.to(device)
         labels          = labels.to(device)

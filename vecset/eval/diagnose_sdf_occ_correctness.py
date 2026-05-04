@@ -149,7 +149,7 @@ def main():
             it = iter(loader); batch = next(it)
 
         (points, labels, surface, gt_pc, surface_normals, gt_normals, _, _,
-         occ_gt_grid, sdf_gt_grid) = batch
+         occ_gt_grid, sdf_gt_grid, *_) = batch
         if sdf_gt_grid.numel() == 0:
             n_skipped += 1
             continue

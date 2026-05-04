@@ -1,0 +1,62 @@
+# Smoke-train preset for ConvONet integration. 1 epoch, ~32 chairs.
+# Verifies the train→val→checkpoint pipeline end-to-end. Not a quality run.
+
+model:
+  arch: pointnet_deepsdf
+  use_normals: false
+  point_cloud_size: 8192
+  latent_dim: 256
+  enc_dims: [64, 128, 1024]
+  enc_fc_dim: 512
+  sdf_hidden_dim: 512
+  n_sdf_layers: 8
+  sdf_dropout: 0.2
+  sdf_skip_layer: 4
+  pc_hidden_dim: 256
+
+decoder:
+  active: [convonet]
+  use_eikonal: false
+  use_consistency: false
+  voxel_resolution: 0
+  occ_decoder_type: none
+  convonet:
+    enabled: true
+    n_input: 3000
+    input_noise: 0.005
+    n_query: 2048
+    query_extent: 1.0
+    c_dim: 32
+    plane_resolution: 64
+    encoder_hidden_dim: 32
+    encoder_n_blocks: 5
+    unet_depth: 4
+    unet_start_filts: 32
+    unet_merge_mode: concat
+    decoder_hidden_size: 32
+    decoder_n_blocks: 5
+    decoder_sample_mode: bilinear
+    padding: 0.1
+    coord_scale: 0.5
+    scatter_type: max
+    lambda_occ: 1.0
+
+train:
+  epochs: 1
+  batch_size: 4
+  accum_iter: 1
+  warmup_epochs: 0
+
+optimizer:
+  blr: 1.0e-4
+  min_lr: 1.0e-6
+  weight_decay: 0.0
+
+data:
+  folder: /mnt/LIVELAB_NAS/shashank/3d_joint_rep/data/shapenet_npz
+  augment: false
+  categories: ["03001627"]
+  num_workers: 4
+
+output_dir: output/ae/convonet_chairs_smoke
+log_dir: output/ae/convonet_chairs_smoke

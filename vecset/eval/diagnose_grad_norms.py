@@ -206,7 +206,7 @@ def main():
         n_done += 1
 
         (points, labels, surface, gt_pc, surface_normals, gt_normals, _, _,
-         occ_gt_grid, sdf_gt_grid) = batch
+         occ_gt_grid, sdf_gt_grid, *_) = batch
         points = points.to(device, non_blocking=True)
         labels = labels.to(device, non_blocking=True)
         surface = surface.to(device, non_blocking=True)
