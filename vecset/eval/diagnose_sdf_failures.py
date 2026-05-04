@@ -35,13 +35,14 @@ def bbox_diagonal(pts: np.ndarray) -> float:
 
 
 def diagnose_run(run_name: str, resolution: int, max_shapes: int,
-                 dataset: ShapeNet, device: torch.device) -> list[dict]:
+                 dataset: ShapeNet, device: torch.device,
+                 ckpt_epoch: int = 999) -> list[dict]:
     out_dir = Path("output/ae") / run_name
     config_path = out_dir / "config.yaml"
-    ckpt_path   = out_dir / "checkpoint-999.pth"
+    ckpt_path   = out_dir / f"checkpoint-{ckpt_epoch}.pth"
 
     if not config_path.exists() or not ckpt_path.exists():
-        print(f"[SKIP] {run_name}: missing config or checkpoint")
+        print(f"[SKIP] {run_name}@{ckpt_epoch}: missing config or checkpoint ({ckpt_path})")
         return []
 
     cfg = load_config(str(config_path))
@@ -81,7 +82,7 @@ def diagnose_run(run_name: str, resolution: int, max_shapes: int,
 
         mesh = extract_mesh(sdf_vol, resolution)
         if mesh is None or len(mesh.faces) == 0:
-            rows.append(dict(run=run_name, shape_id=shape_id,
+            rows.append(dict(run=run_name, ckpt_epoch=ckpt_epoch, shape_id=shape_id,
                              neg_frac=neg_frac, bbox_diag=float('nan'),
                              chamfer=float('nan'), mesh_ok=False))
             continue
@@ -90,7 +91,7 @@ def diagnose_run(run_name: str, resolution: int, max_shapes: int,
         cd        = chamfer_l2sq(pred_pts, gt_pc)
         bbox_diag = bbox_diagonal(pred_pts)
 
-        rows.append(dict(run=run_name, shape_id=shape_id,
+        rows.append(dict(run=run_name, ckpt_epoch=ckpt_epoch, shape_id=shape_id,
                          neg_frac=neg_frac, bbox_diag=bbox_diag,
                          chamfer=cd, mesh_ok=True))
 
@@ -106,6 +107,9 @@ def main():
     parser.add_argument('--max_shapes', type=int, default=None,
                         help='Cap number of val shapes (default: all)')
     parser.add_argument('--split', default='val', choices=['train', 'val'])
+    parser.add_argument('--ckpt-epochs', type=int, nargs='+', default=[999],
+                        help='Checkpoint epochs to evaluate (one or more); '
+                             'expands to checkpoint-{N}.pth per --runs entry')
     parser.add_argument('--out', default='output/ae/analysis/sdf_diagnosis.csv')
     cli = parser.parse_args()
 
@@ -129,33 +133,37 @@ def main():
 
     all_rows = []
     for run in cli.runs:
-        rows = diagnose_run(run, cli.resolution, cli.max_shapes, dataset, device)
-        all_rows.extend(rows)
+        for epoch in cli.ckpt_epochs:
+            rows = diagnose_run(run, cli.resolution, cli.max_shapes, dataset,
+                                device, ckpt_epoch=epoch)
+            all_rows.extend(rows)
 
     Path(cli.out).parent.mkdir(parents=True, exist_ok=True)
     with open(cli.out, 'w', newline='') as f:
-        writer = csv.DictWriter(f, fieldnames=['run', 'shape_id', 'neg_frac',
-                                               'bbox_diag', 'chamfer', 'mesh_ok'])
+        writer = csv.DictWriter(f, fieldnames=['run', 'ckpt_epoch', 'shape_id',
+                                               'neg_frac', 'bbox_diag',
+                                               'chamfer', 'mesh_ok'])
         writer.writeheader()
         writer.writerows(all_rows)
     print(f"\nSaved {len(all_rows)} rows → {cli.out}")
 
-    # Print summary per run
+    # Print summary per (run, epoch)
     print("\n── Summary ──────────────────────────────────────────────────────")
-    print(f"{'run':<55} {'n':>4} {'skip':>4}  {'neg_frac':>9}  {'bbox_diag':>9}  {'CD mean':>8}  {'CD p99':>8}")
+    print(f"{'run@epoch':<60} {'n':>4} {'skip':>4}  {'neg_frac':>9}  {'bbox_diag':>9}  {'CD mean':>8}  {'CD p99':>8}")
     from itertools import groupby
-    key = lambda r: r['run']
-    for run, group in groupby(sorted(all_rows, key=key), key=key):
+    key = lambda r: (r['run'], r['ckpt_epoch'])
+    for (run, epoch), group in groupby(sorted(all_rows, key=key), key=key):
         g = list(group)
         ok = [r for r in g if r['mesh_ok']]
         skip = len(g) - len(ok)
+        label = f"{run}@{epoch}"
         if not ok:
-            print(f"{run:<55} {'N/A':>4} {skip:>4}")
+            print(f"{label:<60} {'N/A':>4} {skip:>4}")
             continue
         nf  = np.array([r['neg_frac'] for r in ok])
         bd  = np.array([r['bbox_diag'] for r in ok])
         cd  = np.array([r['chamfer']   for r in ok])
-        print(f"{run:<55} {len(ok):>4} {skip:>4}  "
+        print(f"{label:<60} {len(ok):>4} {skip:>4}  "
               f"{nf.mean():>8.3f}±{nf.std():.3f}  "
               f"{bd.mean():>8.3f}±{bd.std():.3f}  "
               f"{cd.mean()*1e3:>7.2f}  "
