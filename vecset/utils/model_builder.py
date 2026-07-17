@@ -25,6 +25,7 @@ def build_model(cfg, device='cpu'):
         voxel_base_channels=getattr(cfg.decoder, 'voxel_base_channels', 256),
         voxel_bottleneck_channels=getattr(cfg.decoder, 'voxel_bottleneck_channels', 4),
         occ_decoder_type=getattr(cfg.decoder, 'occ_decoder_type', 'none'),
+        occ_private_dim=getattr(cfg.decoder, 'occ_private_dim', 0),
         use_dec_projections=getattr(cfg.model, 'use_dec_projections', False),
     )
     # ConvONet tri-plane head (PointNet arch only for now).

@@ -458,6 +458,10 @@ class PointNetAutoEncoder(nn.Module):
         voxel_base_channels: int = 256,
         voxel_bottleneck_channels: int = 4,
         occ_decoder_type: str = 'none',
+        # Occ-private latent dims: encoder emits latent_dim + occ_private_dim;
+        # SDF/PC read only the first latent_dim (shared), occ reads all of it, so
+        # the extra dims receive gradient only from occ (dedicated capacity).
+        occ_private_dim: int = 0,
         # Decoder-specific latent projections (Intervention A)
         use_dec_projections: bool = False,
         # ConvONet tri-plane occupancy head (parallel branch with its own encoder)
@@ -482,8 +486,13 @@ class PointNetAutoEncoder(nn.Module):
         self.use_normals = use_normals
         self.use_dec_projections = use_dec_projections
 
+        # Occ-private dims: encoder produces latent_dim (shared) + occ_private_dim.
+        self.latent_dim = latent_dim
+        self.occ_private_dim = occ_private_dim
+        enc_out = latent_dim + occ_private_dim
+
         self.encoder = PointNetEncoder(
-            latent_dim=latent_dim, in_channels=in_channels,
+            latent_dim=enc_out, in_channels=in_channels,
             enc_dims=enc_dims, fc_dim=enc_fc_dim,
         )
         self.sdf_decoder = DeepSDFDecoder(
@@ -506,23 +515,24 @@ class PointNetAutoEncoder(nn.Module):
                 num_points=num_pc_points, out_channels=out_channels,
             )
 
-        # Occupancy decoder selection
+        # Occupancy decoder selection — reads the FULL encoder output (shared +
+        # occ-private dims), so its input dim is enc_out (= latent_dim + occ_private_dim).
         if occ_decoder_type == 'dcgan_gn':
             self.occ_decoder = OccGridDecoderDCGAN_GN(
-                latent_dim=latent_dim, base_channels=voxel_base_channels)
+                latent_dim=enc_out, base_channels=voxel_base_channels)
         elif occ_decoder_type == 'flexible':
             self.occ_decoder = OccupancyDecoder3D(
-                latent_dim=latent_dim, resolution=voxel_resolution,
+                latent_dim=enc_out, resolution=voxel_resolution,
                 base_channels=voxel_base_channels)
         elif occ_decoder_type == 'dcgan_slim':
             self.occ_decoder = OccGridDecoderDCGANSlim(
-                latent_dim=latent_dim,
+                latent_dim=enc_out,
                 base_channels=voxel_base_channels,
                 bottleneck_channels=voxel_bottleneck_channels,
             )
         else:
             self.occ_decoder = OccGridDecoderDCGAN(
-                latent_dim=latent_dim, base_channels=voxel_base_channels
+                latent_dim=enc_out, base_channels=voxel_base_channels
             )
         # Backward compat: expose as voxel_decoder for eval scripts
         self.voxel_decoder = self.occ_decoder
@@ -531,7 +541,7 @@ class PointNetAutoEncoder(nn.Module):
         if use_dec_projections:
             self.proj_sdf = DecoderProjection(latent_dim)
             self.proj_pc  = DecoderProjection(latent_dim)
-            self.proj_occ = DecoderProjection(latent_dim)
+            self.proj_occ = DecoderProjection(enc_out)
         else:
             self.proj_sdf = self.proj_pc = self.proj_occ = None
 
@@ -583,7 +593,9 @@ class PointNetAutoEncoder(nn.Module):
         # Shared PointNet encoder is only needed for sdf/pc/occ branches.
         need_shared_latent = bool(active & {'sdf', 'pc', 'occ'})
         if need_shared_latent:
-            latent = self.encoder(pc)
+            full_latent = self.encoder(pc)                 # [B, latent_dim + occ_private_dim]
+            latent = full_latent[:, :self.latent_dim]      # shared latent (SDF/PC)
+            # Expose the shared latent (consistency/probes/flow read this).
             result['latent'] = latent
 
         if 'sdf' in active:
@@ -609,7 +621,8 @@ class PointNetAutoEncoder(nn.Module):
                 result['pc'] = self.pc_decoder(z_pc)
 
         if 'occ' in active and self.occ_decoder is not None:
-            z_occ = self.proj_occ(latent) if self.proj_occ is not None else latent
+            # occ reads the FULL encoder output (shared + occ-private dims).
+            z_occ = self.proj_occ(full_latent) if self.proj_occ is not None else full_latent
             result['occ'] = self.occ_decoder(z_occ)
 
         if 'convonet' in active and self.convonet is not None:
@@ -632,7 +645,8 @@ def pointnet_deepsdf(pc_size=8192, num_pc_points=8192, use_checkpoint=False,
                      pc_head_sizes=None,
                      voxel_resolution=0, voxel_base_channels=256,
                      voxel_bottleneck_channels=4,
-                     occ_decoder_type='none', use_dec_projections=False,
+                     occ_decoder_type='none', occ_private_dim=0,
+                     use_dec_projections=False,
                      use_convonet=False, convonet_c_dim=32,
                      convonet_plane_resolution=64,
                      convonet_encoder_hidden_dim=32,
@@ -656,6 +670,7 @@ def pointnet_deepsdf(pc_size=8192, num_pc_points=8192, use_checkpoint=False,
         voxel_base_channels=voxel_base_channels,
         voxel_bottleneck_channels=voxel_bottleneck_channels,
         occ_decoder_type=occ_decoder_type,
+        occ_private_dim=occ_private_dim,
         use_dec_projections=use_dec_projections,
         use_convonet=use_convonet,
         convonet_c_dim=convonet_c_dim,
