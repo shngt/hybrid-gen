@@ -1,0 +1,70 @@
+model:
+  arch: pointnet_deepsdf
+  use_normals: true
+  point_cloud_size: 8192
+  latent_dim: 256
+  enc_dims: [64, 128, 1024]
+  enc_fc_dim: 512
+  sdf_hidden_dim: 512
+  n_sdf_layers: 8
+  sdf_dropout: 0.2
+  sdf_skip_layer: 4
+  pc_hidden_dim: 256
+
+decoder:
+  active: [sdf, pc, occ]
+  use_eikonal: false
+  sdf_clamp: 0.1
+
+  use_consistency: true
+  consistency_start_epoch: 100
+  consistency_ramp_epochs: 0
+  lambda_consistency: 0.5
+  lambda_normal: 0.1
+  bidirectional_consistency: true
+  lambda_pc: 1.0
+  lambda_normal_pc: 0.1
+  num_pc_points: 8192
+  gt_pc_size: 8192
+
+  voxel_resolution: 64
+  voxel_base_channels: 64
+  occ_decoder_type: dcgan
+  lambda_occ: 1.0
+
+  # Weighted-BCE ablation: chairs are ~6% inside (pos), so pos_weight=15
+  # balances inside vs outside loss contribution. Hypothesis: rebalancing
+  # OCC's class prior reduces the encoder-pull-toward-conservative-inside
+  # that we believe drives mesh contraction with simultaneous SDF↔Occ cons.
+  # See notes/results_monotonic.md for the failure analysis.
+  occ_pos_weight: 15.0
+
+  # Same monotonic SDF↔Occ pairwise consistency as
+  # chairs_both_dcgan_monotonic_pred_prob_cross100_wt0.5 — only OCC BCE
+  # weighting changes, so this is a clean 1-knob ablation.
+  sdf_occ_consistency_type: monotonic
+  sdf_occ_consistency_start_epoch: 100
+  sdf_occ_consistency_weight: 0.5
+  sdf_occ_pairwise_use_gt_sdf: false
+  sdf_occ_pairwise_n_pairs: 4096
+  sdf_occ_pairwise_margin: 0.0
+  sdf_occ_pairwise_drop_eps_ds: 1.0e-3
+  sdf_occ_pairwise_frac_inside: 0.5
+  sdf_occ_pairwise_detach_sdf: true
+  sdf_occ_pairwise_target_space: prob
+
+train:
+  epochs: 1000
+  batch_size: 16
+  accum_iter: 4
+
+optimizer:
+  blr: 5.0e-4
+  weight_decay: 1.0e-4
+
+data:
+  folder: /mnt/LIVELAB_NAS/shashank/3d_joint_rep/data/shapenet_npz
+  augment: false
+
+output_dir: output/ae/chairs_both_dcgan_monotonic_pred_prob_cross100_wt0.5_wbce15
+log_dir: output/ae/chairs_both_dcgan_monotonic_pred_prob_cross100_wt0.5_wbce15

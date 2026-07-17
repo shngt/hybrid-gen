@@ -128,6 +128,8 @@ def main(cfg, epoch_callback=None):
         sdf_dropout=cfg.model.sdf_dropout,
         sdf_skip_layer=cfg.model.sdf_skip_layer,
         pc_hidden_dim=cfg.model.pc_hidden_dim,
+        pc_head_sizes=(list(cfg.decoder.pc_head_sizes)
+                       if getattr(cfg.decoder, 'pc_head_sizes', None) else None),
         voxel_resolution=getattr(cfg.decoder, 'voxel_resolution', 0),
         voxel_base_channels=getattr(cfg.decoder, 'voxel_base_channels', 256),
         voxel_bottleneck_channels=getattr(cfg.decoder, 'voxel_bottleneck_channels', 4),

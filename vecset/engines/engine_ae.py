@@ -80,6 +80,30 @@ def surfel_loss(pred_xyz: torch.Tensor, pred_normals: torch.Tensor,
     return loss_cd, loss_normal
 
 
+def multihead_pc_loss(pc_heads, gt_pc, gt_normals=None, use_normals=False):
+    """Per-head PC loss (arXiv 2505.19057 Eq. 5): mean over heads of the
+    bidirectional Chamfer (or surfel loss) between each head's output and the
+    FULL GT cloud, so every head must cover the whole shape.
+
+    Normals are normalized per head — do not slice them off a concatenated
+    cloud, the per-head NN matching differs.
+
+    Returns: (loss_chamfer, loss_normal_pc | None, cd_per_head, nl_per_head)
+    """
+    cd_list, nl_list = [], []
+    for h in pc_heads:
+        if use_normals:
+            h_normals = F.normalize(h[:, :, 3:], dim=-1)
+            cd, nl = surfel_loss(h[:, :, :3], h_normals, gt_pc, gt_normals)
+            nl_list.append(nl)
+        else:
+            cd = chamfer_loss(h[:, :, :3], gt_pc)
+        cd_list.append(cd)
+    loss_chamfer   = torch.stack(cd_list).mean()
+    loss_normal_pc = torch.stack(nl_list).mean() if nl_list else None
+    return loss_chamfer, loss_normal_pc, cd_list, nl_list
+
+
 def _build_sdf_inputs(points, surface, use_eikonal, use_consistency,
                       use_normals=False):
     """Assemble the full query tensor for the SDF decoder.
@@ -653,19 +677,27 @@ def cross_decoder_consistency(model, latent, pc_pred, lambda_normal,
 
 
 def build_manifold_latents(latent, interp_enabled=True, noise_enabled=True,
-                           noise_std=0.1, noise_std_mode='fraction'):
+                           noise_std=0.1, noise_std_mode='fraction',
+                           interp_multiplier=1):
     """Synthesize on-manifold latents from a batch of real encoder latents via
     interpolation and/or additive noise. Used as a fallback when no flow model
     is provided.
+
+    `interp_multiplier` controls how many independent [B, D] interpolation
+    tensors are produced (1x = B synthetic latents, 2x = 2B, 4x = 4B), each a
+    fresh random pairwise interpolation. The consistency loss averages over the
+    returned list, so a larger multiplier increases interpolated-latent coverage
+    per step at the same loss weight.
 
     Returns a list of [B, D] tensors. Gradients flow back to the encoder.
     """
     out = []
     B, D = latent.shape
     if interp_enabled and B > 1:
-        idx = torch.randperm(B, device=latent.device)
-        alpha = torch.rand(B, 1, device=latent.device, dtype=latent.dtype)
-        out.append(alpha * latent + (1.0 - alpha) * latent[idx])
+        for _ in range(max(1, int(interp_multiplier))):
+            idx = torch.randperm(B, device=latent.device)
+            alpha = torch.rand(B, 1, device=latent.device, dtype=latent.dtype)
+            out.append(alpha * latent + (1.0 - alpha) * latent[idx])
     if noise_enabled:
         if noise_std_mode == 'fraction':
             scale = noise_std * latent.detach().std(dim=0, keepdim=True)  # [1, D]
@@ -822,8 +854,13 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     occ_loss_type    = getattr(args.decoder, 'occ_loss_type', 'bce')
     occ_is_sdf       = occ_loss_type in ('sdf_l1', 'sdf_l2')
     occ_sdf_clamp    = getattr(args.decoder, 'occ_sdf_clamp', sdf_clamp)
-    occ_criterion    = (torch.nn.BCEWithLogitsLoss()
-                        if use_occ and occ_loss_type == 'bce' else None)
+    occ_pos_weight   = getattr(args.decoder, 'occ_pos_weight', None)
+    if use_occ and occ_loss_type == 'bce':
+        pw = (torch.tensor([float(occ_pos_weight)], device=device)
+              if occ_pos_weight is not None else None)
+        occ_criterion = torch.nn.BCEWithLogitsLoss(pos_weight=pw)
+    else:
+        occ_criterion = None
     consistency_start_epoch = getattr(args.decoder, 'consistency_start_epoch', 0)
     consistency_ramp_epochs = getattr(args.decoder, 'consistency_ramp_epochs', 0)
     # Only activate consistency loss once we've reached the start epoch
@@ -862,6 +899,12 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     sdf_occ_l2_n_samples  = getattr(args.decoder, 'sdf_occ_l2_n_samples', 4096)
     sdf_occ_l2_clamp      = getattr(args.decoder, 'sdf_occ_l2_clamp', occ_sdf_clamp)
     sdf_occ_l2_detach_sdf = getattr(args.decoder, 'sdf_occ_l2_detach_sdf', False)
+    # Latent decorrelation / variance regularization (VICReg-style).
+    # Pushes the encoder to spread mass across more coordinates so effective
+    # rank doesn't collapse under joint pressure (see notes/latent_spectrum.md).
+    latent_var_w   = getattr(args.decoder, 'latent_var_loss_weight', 0.0)
+    latent_var_tgt = getattr(args.decoder, 'latent_var_target', 1.0)
+    latent_cov_w   = getattr(args.decoder, 'latent_cov_loss_weight', 0.0)
     # Pairwise-monotonic-type consistency (rank hinge between occ logit and SDF)
     sdf_occ_pairwise_use_gt_sdf  = getattr(args.decoder, 'sdf_occ_pairwise_use_gt_sdf', True)
     sdf_occ_pairwise_n_pairs     = getattr(args.decoder, 'sdf_occ_pairwise_n_pairs', 4096)
@@ -904,6 +947,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     if manifold_sdf_occ_weight is None:
         manifold_sdf_occ_weight = sdf_occ_cons_weight
     manifold_interp_enabled  = getattr(args.decoder, 'manifold_interp_enabled', True)
+    manifold_interp_multiplier = getattr(args.decoder, 'manifold_interp_multiplier', 1)
     manifold_noise_enabled   = getattr(args.decoder, 'manifold_noise_enabled', True)
     manifold_noise_std       = getattr(args.decoder, 'manifold_noise_std', 0.1)
     manifold_noise_std_mode  = getattr(args.decoder, 'manifold_noise_std_mode', 'fraction')
@@ -979,7 +1023,18 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
 
             if 'pc' in active:
                 pc_pred = outputs['pc']
-                if use_normals:
+                pc_cd_heads, pc_nl_heads = [], []
+                loss_chamfer_concat = None
+                if 'pc_heads' in outputs:
+                    loss_chamfer, loss_normal_pc, pc_cd_heads, pc_nl_heads = multihead_pc_loss(
+                        outputs['pc_heads'], gt_pc, gt_normals, use_normals)
+                    loss_pc = loss_chamfer
+                    if loss_normal_pc is not None:
+                        loss_pc = loss_pc + lambda_normal_pc * loss_normal_pc
+                    # Metric only: concat cloud vs GT, comparable to single-head runs.
+                    with torch.no_grad():
+                        loss_chamfer_concat = chamfer_loss(pc_pred[:, :, :3], gt_pc)
+                elif use_normals:
                     pc_normals = F.normalize(pc_pred[:, :, 3:], dim=-1)
                     loss_chamfer, loss_normal_pc = surfel_loss(
                         pc_pred[:, :, :3], pc_normals,
@@ -1100,6 +1155,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                         noise_enabled=manifold_noise_enabled,
                         noise_std=manifold_noise_std,
                         noise_std_mode=manifold_noise_std_mode,
+                        interp_multiplier=manifold_interp_multiplier,
                     )
                 _pc_dec  = (model.module.pc_decoder  if hasattr(model, 'module') else model.pc_decoder)
                 _occ_dec = (model.module.occ_decoder if hasattr(model, 'module') else model.occ_decoder)
@@ -1198,6 +1254,27 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             if manifold_sdf_occ_loss is not None:
                 loss = loss + manifold_cons_weight * manifold_sdf_occ_weight * manifold_sdf_occ_loss
 
+            # Latent variance / decorrelation regularizer. Acts directly on
+            # the encoder output. Variance term pushes per-coord std up to
+            # target; covariance term penalises off-diagonal Cov(Z).
+            loss_latent_var = None
+            loss_latent_cov = None
+            if (latent_var_w > 0 or latent_cov_w > 0) and 'latent' in outputs:
+                z = outputs['latent']
+                if z.ndim == 3:
+                    z = z.flatten(0, 1)  # vecset [B, M, D] → [B*M, D]
+                z_c = z - z.mean(dim=0, keepdim=True)
+                if latent_var_w > 0:
+                    std = torch.sqrt(z_c.var(dim=0, unbiased=False) + 1e-4)
+                    loss_latent_var = F.relu(latent_var_tgt - std).mean()
+                    loss = loss + latent_var_w * loss_latent_var
+                if latent_cov_w > 0:
+                    B_, D_ = z_c.shape
+                    cov = (z_c.transpose(0, 1) @ z_c) / max(1, B_ - 1)
+                    off = cov - torch.diag(torch.diag(cov))
+                    loss_latent_cov = off.pow(2).sum() / D_
+                    loss = loss + latent_cov_w * loss_latent_cov
+
         loss_value = loss.item()
         if not math.isfinite(loss_value):
             print("Loss is {}, stopping training".format(loss_value))
@@ -1262,6 +1339,13 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             metric_logger.update(loss_chamfer=loss_chamfer.item())
             if use_normals and loss_normal_pc is not None:
                 metric_logger.update(loss_normal_pc=loss_normal_pc.item())
+            if pc_cd_heads:
+                metric_logger.update(**{f'loss_chamfer_h{i}': cd.item()
+                                        for i, cd in enumerate(pc_cd_heads)})
+                metric_logger.update(**{f'loss_normal_pc_h{i}': nl.item()
+                                        for i, nl in enumerate(pc_nl_heads)})
+            if loss_chamfer_concat is not None:
+                metric_logger.update(loss_chamfer_concat=loss_chamfer_concat.item())
         if cross_consistency_loss is not None:
             metric_logger.update(loss_cross_consistency=cross_consistency_loss.item(),
                                  loss_cross_norm_align=cross_norm_align.item())
@@ -1279,6 +1363,10 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             metric_logger.update(loss_manifold_cross_cons=manifold_cross_loss.item())
         if manifold_sdf_occ_loss is not None:
             metric_logger.update(loss_manifold_sdf_occ_cons=manifold_sdf_occ_loss.item())
+        if loss_latent_var is not None:
+            metric_logger.update(loss_latent_var=loss_latent_var.item())
+        if loss_latent_cov is not None:
+            metric_logger.update(loss_latent_cov=loss_latent_cov.item())
 
         max_lr = max(g["lr"] for opt in _opts for g in opt.param_groups)
         metric_logger.update(lr=max_lr)
@@ -1302,6 +1390,12 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                 log_writer.add_scalar('train/loss_chamfer', loss_chamfer.item(), epoch_1000x)
                 if use_normals and loss_normal_pc is not None:
                     log_writer.add_scalar('train/loss_normal_pc', loss_normal_pc.item(), epoch_1000x)
+                for i, cd in enumerate(pc_cd_heads):
+                    log_writer.add_scalar(f'train/loss_chamfer_h{i}', cd.item(), epoch_1000x)
+                for i, nl in enumerate(pc_nl_heads):
+                    log_writer.add_scalar(f'train/loss_normal_pc_h{i}', nl.item(), epoch_1000x)
+                if loss_chamfer_concat is not None:
+                    log_writer.add_scalar('train/loss_chamfer_concat', loss_chamfer_concat.item(), epoch_1000x)
             if cross_consistency_loss is not None:
                 log_writer.add_scalar('train/loss_cross_consistency', cross_consistency_loss.item(), epoch_1000x)
                 log_writer.add_scalar('train/loss_cross_norm_align', cross_norm_align.item(), epoch_1000x)
@@ -1465,7 +1559,19 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
 
         if 'pc' in active:
             pc_pred = outputs['pc']
-            if use_normals:
+            if 'pc_heads' in outputs:
+                loss_chamfer, loss_normal_pc, pc_cd_heads, pc_nl_heads = multihead_pc_loss(
+                    outputs['pc_heads'], gt_pc, gt_normals, use_normals)
+                if loss_normal_pc is not None:
+                    metric_logger.update(loss_normal_pc=loss_normal_pc.item())
+                metric_logger.update(**{f'loss_chamfer_h{i}': cd.item()
+                                        for i, cd in enumerate(pc_cd_heads)})
+                metric_logger.update(**{f'loss_normal_pc_h{i}': nl.item()
+                                        for i, nl in enumerate(pc_nl_heads)})
+                # Concat-cloud Chamfer: the run-to-run comparable scalar.
+                loss_chamfer_concat = chamfer_loss(pc_pred[:, :, :3], gt_pc)
+                metric_logger.update(loss_chamfer_concat=loss_chamfer_concat.item())
+            elif use_normals:
                 pc_normals = F.normalize(pc_pred[:, :, 3:], dim=-1)
                 loss_chamfer, loss_normal_pc = surfel_loss(
                     pc_pred[:, :, :3], pc_normals, gt_pc, gt_normals)
@@ -1579,6 +1685,11 @@ def val_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             log_writer.add_scalar('val/pred_neg_frac', stats['pred_neg_frac'], epoch)
         if 'loss_chamfer' in stats:
             log_writer.add_scalar('val/loss_chamfer', stats['loss_chamfer'], epoch)
+        if 'loss_chamfer_concat' in stats:
+            log_writer.add_scalar('val/loss_chamfer_concat', stats['loss_chamfer_concat'], epoch)
+        for k in stats:
+            if k.startswith('loss_chamfer_h') or k.startswith('loss_normal_pc_h'):
+                log_writer.add_scalar(f'val/{k}', stats[k], epoch)
         if 'loss_occ' in stats:
             log_writer.add_scalar('val/loss_occ', stats['loss_occ'], epoch)
         if 'occ_iou' in stats:

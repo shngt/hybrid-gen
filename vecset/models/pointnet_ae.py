@@ -117,6 +117,33 @@ class PointCloudDecoder(nn.Module):
         return self.fc(latent).view(B, self.num_points, self.out_channels)
 
 
+class MultiHeadPointCloudDecoder(nn.Module):
+    """M parallel FC decoder heads on a shared latent (arXiv 2505.19057).
+
+    Each head emits its own subset of points; the final cloud is the
+    concatenation. forward() returns the concatenated cloud so the module is
+    a drop-in replacement for PointCloudDecoder; forward_heads() exposes the
+    per-head outputs for the per-head Chamfer loss (paper Eq. 5).
+    """
+    def __init__(self, latent_dim: int = 256, hidden_dim: int = 256,
+                 head_sizes=(4096, 4096), out_channels: int = 3):
+        super().__init__()
+        self.head_sizes   = [int(n) for n in head_sizes]
+        self.num_points   = sum(self.head_sizes)
+        self.out_channels = out_channels
+        self.heads = nn.ModuleList([
+            PointCloudDecoder(latent_dim=latent_dim, hidden_dim=hidden_dim,
+                              num_points=n, out_channels=out_channels)
+            for n in self.head_sizes
+        ])
+
+    def forward_heads(self, latent: torch.Tensor) -> list:
+        return [head(latent) for head in self.heads]
+
+    def forward(self, latent: torch.Tensor) -> torch.Tensor:
+        return torch.cat(self.forward_heads(latent), dim=1)
+
+
 # ── 3D CNN Occupancy Decoder ──────────────────────────────────────────────────
 
 class OccupancyDecoder3D(nn.Module):
@@ -423,6 +450,7 @@ class PointNetAutoEncoder(nn.Module):
         # PC decoder
         pc_hidden_dim: int = 256,
         num_pc_points: int = 8192,
+        pc_head_sizes: list = None,
         # Surfel mode
         use_normals: bool = False,
         # Occupancy decoder
@@ -463,10 +491,20 @@ class PointNetAutoEncoder(nn.Module):
             n_layers=n_sdf_layers, dropout=sdf_dropout,
             skip_layer=sdf_skip_layer,
         )
-        self.pc_decoder = PointCloudDecoder(
-            latent_dim=latent_dim, hidden_dim=pc_hidden_dim,
-            num_points=num_pc_points, out_channels=out_channels,
-        )
+        self.pc_head_sizes = list(pc_head_sizes) if pc_head_sizes else None
+        if self.pc_head_sizes:
+            self.pc_decoder = MultiHeadPointCloudDecoder(
+                latent_dim=latent_dim, hidden_dim=pc_hidden_dim,
+                head_sizes=self.pc_head_sizes, out_channels=out_channels,
+            )
+            if self.pc_decoder.num_points != num_pc_points:
+                print(f"[pc_decoder] multi-head total {self.pc_decoder.num_points} "
+                      f"!= decoder.num_pc_points {num_pc_points} — head_sizes take precedence")
+        else:
+            self.pc_decoder = PointCloudDecoder(
+                latent_dim=latent_dim, hidden_dim=pc_hidden_dim,
+                num_points=num_pc_points, out_channels=out_channels,
+            )
 
         # Occupancy decoder selection
         if occ_decoder_type == 'dcgan_gn':
@@ -563,7 +601,12 @@ class PointNetAutoEncoder(nn.Module):
 
         if 'pc' in active:
             z_pc = self.proj_pc(latent) if self.proj_pc is not None else latent
-            result['pc'] = self.pc_decoder(z_pc)
+            if isinstance(self.pc_decoder, MultiHeadPointCloudDecoder):
+                head_outs = self.pc_decoder.forward_heads(z_pc)
+                result['pc_heads'] = head_outs
+                result['pc'] = torch.cat(head_outs, dim=1)
+            else:
+                result['pc'] = self.pc_decoder(z_pc)
 
         if 'occ' in active and self.occ_decoder is not None:
             z_occ = self.proj_occ(latent) if self.proj_occ is not None else latent
@@ -586,6 +629,7 @@ def pointnet_deepsdf(pc_size=8192, num_pc_points=8192, use_checkpoint=False,
                      use_normals=False, latent_dim=256, enc_dims=(64, 128, 1024),
                      enc_fc_dim=512, sdf_hidden_dim=512, n_sdf_layers=8,
                      sdf_dropout=0.2, sdf_skip_layer=4, pc_hidden_dim=256,
+                     pc_head_sizes=None,
                      voxel_resolution=0, voxel_base_channels=256,
                      voxel_bottleneck_channels=4,
                      occ_decoder_type='none', use_dec_projections=False,
@@ -606,7 +650,8 @@ def pointnet_deepsdf(pc_size=8192, num_pc_points=8192, use_checkpoint=False,
         enc_fc_dim=enc_fc_dim, sdf_hidden_dim=sdf_hidden_dim,
         n_sdf_layers=n_sdf_layers, sdf_dropout=sdf_dropout,
         sdf_skip_layer=sdf_skip_layer, pc_hidden_dim=pc_hidden_dim,
-        num_pc_points=num_pc_points, use_normals=use_normals,
+        num_pc_points=num_pc_points, pc_head_sizes=pc_head_sizes,
+        use_normals=use_normals,
         voxel_resolution=voxel_resolution,
         voxel_base_channels=voxel_base_channels,
         voxel_bottleneck_channels=voxel_bottleneck_channels,
