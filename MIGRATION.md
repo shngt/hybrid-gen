@@ -34,6 +34,11 @@ Both systems are Globus collections ("TACC Vista", "TACC Lonestar6"). In the Glo
 Globus handles the 50110 files concurrently + restart/checksums (~30–60 min). Do NOT scp 724G.
 Our watertight set (`shapenet_npz_spher`, 538G) only if continuing the watertight/PointNet thread.
 
+**Splits:** carried in-repo under `splits/` (see `splits/README.md`) — the reimpl split is *procedural*
+(sorted-glob, last 10% = val; regenerable from the data), but `shapenet_val_common_clean.csv` (477, the
+decontaminated eval split used by all consistency/OOD comparisons) is an intersection and must travel.
+Point eval scripts at it, e.g. `--csv $REPO/splits/shapenet_val_common_clean.csv`.
+
 ## 4. Environment — rebuild on LS6 (x86_64)
 No env spec is committed; regenerate from the working Vista env, then rebuild:
 ```bash
