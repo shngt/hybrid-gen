@@ -1,0 +1,197 @@
+
+import glob
+import os
+
+import torch
+from torch.utils import data
+from torch.utils.data import default_collate
+
+import numpy as np
+
+import trimesh
+
+
+def collate_fn(batch):
+    transposed = list(zip(*batch))
+    result = []
+    for items in transposed:
+        if items[0] is None:
+            result.append(None)
+        else:
+            result.append(default_collate(list(items)))
+    return result
+
+class Objaverse(data.Dataset):
+    def __init__(
+        self, 
+        split, 
+        transform=None, 
+        sdf_sampling=True, 
+        sdf_size=4096, 
+        surface_sampling=True, 
+        surface_size=2048,
+        dataset_folder='/scratch/09034/sp53252/hygen/chairs_sph_pts_npz/',
+        return_sdf=True,
+        ):
+        
+        self.surface_size = surface_size
+
+        self.transform = transform
+        self.sdf_sampling = sdf_sampling
+        self.sdf_size = sdf_size
+        self.split = split
+
+        self.surface_sampling = surface_sampling
+
+        self.npz_folder = dataset_folder
+
+        all_files = sorted(glob.glob(os.path.join(dataset_folder, '**', '*.npz'), recursive=True))
+        n_val = max(1, int(0.1 * len(all_files)))
+        if split == 'train':
+            split_files = all_files[:-n_val]
+        else:
+            split_files = all_files[-n_val:]
+
+        self.models = [(f, '') for f in split_files]
+        
+        self.return_sdf = return_sdf
+
+    def __getitem__(self, idx):
+        
+        npz_path = self.models[idx][0]
+        try:
+            with np.load(npz_path) as data:
+                vol_points = data['vol_points']
+                vol_sdf = data['vol_sdf']
+                vol_closest = data['vol_closest_pt'] if 'vol_closest_pt' in data else None
+                near_points = data['near_points']
+                near_sdf = data['near_sdf']
+                near_closest = data['near_closest_pt'] if 'near_closest_pt' in data else None
+                surface = data['surface_points'] 
+        except Exception as e:
+            idx = np.random.randint(self.__len__())
+            return self.__getitem__(idx)
+
+        if self.surface_sampling:
+            ind = np.random.default_rng().choice(surface.shape[0], self.surface_size, replace=False)
+            surface = surface[ind]
+            # surface_normals = surface_normals[ind]
+            # surface_normals = trimesh.unitize(surface_normals)
+        surface = torch.from_numpy(surface)
+
+        # surface_normals = torch.from_numpy(surface_normals).float()
+
+        if self.sdf_sampling:
+            ### make sure balanced sampling, maybe not necessary when doing sdf regression
+            pos_vol_id = vol_sdf<0
+
+            if pos_vol_id.sum() > self.sdf_size//2:
+                ind = np.random.default_rng().choice(pos_vol_id.sum(), self.sdf_size//2, replace=False)
+                pos_vol_points = vol_points[pos_vol_id][ind]
+                pos_vol_sdf = vol_sdf[pos_vol_id][ind]
+                pos_vol_closest = vol_closest[pos_vol_id][ind] if vol_closest is not None else None
+            else:
+                pos_vol_id = near_sdf<0
+                if pos_vol_id.sum() > self.sdf_size//2:
+                    ind = np.random.default_rng().choice(pos_vol_id.sum(), self.sdf_size//2, replace=False)
+                    pos_vol_points = near_points[pos_vol_id][ind]
+                    pos_vol_sdf = near_sdf[pos_vol_id][ind]
+                    pos_vol_closest = near_closest[pos_vol_id][ind] if near_closest is not None else None
+                else:
+                    ind = np.random.default_rng().choice(vol_points.shape[0], self.sdf_size//2, replace=False)
+                    pos_vol_points = vol_points[ind]
+                    pos_vol_sdf = vol_sdf[ind]
+                    pos_vol_closest = vol_closest[ind] if vol_closest is not None else None
+
+            neg_vol_id = vol_sdf>=0
+
+            ind = np.random.default_rng().choice(neg_vol_id.sum(), self.sdf_size//2, replace=False)
+            neg_vol_points = vol_points[neg_vol_id][ind]
+            neg_vol_sdf = vol_sdf[neg_vol_id][ind]
+            neg_vol_closest = vol_closest[neg_vol_id][ind] if vol_closest is not None else None
+
+            vol_points = np.concatenate([pos_vol_points, neg_vol_points], axis=0)
+            vol_sdf = np.concatenate([pos_vol_sdf, neg_vol_sdf], axis=0)
+            vol_closest = np.concatenate([pos_vol_closest, neg_vol_closest], axis=0) if (pos_vol_closest is not None and neg_vol_closest is not None) else None
+            ###
+
+            ind = np.random.default_rng().choice(near_points.shape[0], self.sdf_size, replace=False)
+            near_points = near_points[ind]
+            near_sdf = near_sdf[ind]
+            near_closest = near_closest[ind] if near_closest is not None else None
+
+        
+        vol_points = torch.from_numpy(vol_points)
+        vol_sdf = torch.from_numpy(vol_sdf).float()
+        vol_closest = torch.from_numpy(vol_closest).float() if vol_closest is not None else None
+
+        if self.split == 'train':
+            near_points = torch.from_numpy(near_points)
+            near_sdf = torch.from_numpy(near_sdf).float()
+            near_closest = torch.from_numpy(near_closest).float() if near_closest is not None else None
+
+            points = torch.cat([vol_points, near_points], dim=0)
+            sdf = torch.cat([vol_sdf, near_sdf], dim=0)
+            closest = torch.cat([vol_closest, near_closest], dim=0) if (vol_closest is not None and near_closest is not None) else None
+        else:
+            near_points = torch.from_numpy(near_points)
+            near_sdf = torch.from_numpy(near_sdf).float()
+            near_closest = torch.from_numpy(near_closest).float() if near_closest is not None else None
+
+            points = torch.cat([vol_points, near_points], dim=0)
+            sdf = torch.cat([vol_sdf, near_sdf], dim=0)
+            closest = torch.cat([vol_closest, near_closest], dim=0) if (vol_closest is not None and near_closest is not None) else None
+
+        if self.transform:
+            surface, points = self.transform(surface, points)
+
+        ## random rotation
+        if self.split == 'train':
+            perm = torch.randperm(3)
+            points = points[:, perm]
+            surface = surface[:, perm]
+            closest = closest[:, perm] if closest is not None else None
+
+            negative = torch.randint(2, size=(3,)) * 2 - 1
+            points *= negative[None]
+            surface *= negative[None]
+            if closest is not None:
+                closest *= negative[None]
+
+            roll = torch.randn(1)
+            yaw = torch.randn(1)
+            pitch = torch.randn(1)
+
+            tensor_0 = torch.zeros(1)
+            tensor_1 = torch.ones(1)
+
+            RX = torch.stack([
+                            torch.stack([tensor_1, tensor_0, tensor_0]),
+                            torch.stack([tensor_0, torch.cos(roll), -torch.sin(roll)]),
+                            torch.stack([tensor_0, torch.sin(roll), torch.cos(roll)])]).reshape(3,3)
+
+            RY = torch.stack([
+                            torch.stack([torch.cos(pitch), tensor_0, torch.sin(pitch)]),
+                            torch.stack([tensor_0, tensor_1, tensor_0]),
+                            torch.stack([-torch.sin(pitch), tensor_0, torch.cos(pitch)])]).reshape(3,3)
+
+            RZ = torch.stack([
+                            torch.stack([torch.cos(yaw), -torch.sin(yaw), tensor_0]),
+                            torch.stack([torch.sin(yaw), torch.cos(yaw), tensor_0]),
+                            torch.stack([tensor_0, tensor_0, tensor_1])]).reshape(3,3)
+
+            R = torch.mm(RZ, RY)
+            R = torch.mm(R, RX)
+
+            points = torch.mm(points, R).detach()
+            surface = torch.mm(surface, R).detach()
+            if closest is not None:
+                closest = torch.mm(closest, R).detach()
+              
+        if self.return_sdf is False: # return occupancies (sign) instead
+            sdf = (sdf<0).float()
+
+        return points, sdf, surface, closest, self.models[idx][1], npz_path
+
+    def __len__(self):
+        return len(self.models)

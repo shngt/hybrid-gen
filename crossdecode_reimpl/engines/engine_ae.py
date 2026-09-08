@@ -1,0 +1,274 @@
+# Copyright (c) 2025, Biao Zhang.
+
+import math
+import sys
+from typing import Iterable
+
+import torch
+import torch.nn.functional as F
+
+import utils.misc as misc
+import utils.lr_sched as lr_sched
+
+
+def chamfer_loss(pred, gt, n_subsample=2048):
+    """Differentiable symmetric Chamfer distance with optional subsampling.
+
+    Subsampling keeps GPU memory tractable: with n_subsample=2048 and
+    batch_size=28 the cdist output is 28×2048×2048×4 ≈ 470 MB.
+    """
+    if n_subsample is not None:
+        if pred.shape[1] > n_subsample:
+            idx = torch.randperm(pred.shape[1], device=pred.device)[:n_subsample]
+            pred = pred[:, idx]
+        if gt.shape[1] > n_subsample:
+            idx = torch.randperm(gt.shape[1], device=gt.device)[:n_subsample]
+            gt = gt[:, idx]
+    dist = torch.cdist(pred.float(), gt.float())   # [B, M, N]
+    d_pred_gt = dist.min(dim=2)[0].mean()
+    d_gt_pred = dist.min(dim=1)[0].mean()
+    return (d_pred_gt + d_gt_pred) / 2
+
+
+def calc_iou(output, labels, threshold):
+    target = torch.zeros_like(labels)
+    target[labels >= threshold] = 1
+
+    pred = torch.zeros_like(output)
+    pred[output >= threshold] = 1
+
+    intersection = (pred * target).sum(dim=1)
+    union = (pred + target).gt(0).sum(dim=1) + 1e-5
+    return (intersection / union).mean()
+
+
+
+def _sdf_losses(sdf, labels, criterion):
+    """Compute SDF training losses. sdf: [B, N]."""
+    loss_vol     = criterion(sdf[:, :1024],    labels[:, :1024])
+    loss_near    = criterion(sdf[:, 1024:2048], labels[:, 1024:2048])
+    loss_surface = sdf[:, 2048:].abs().mean()
+    return loss_vol, loss_near, loss_surface
+
+
+@torch.no_grad()
+def evaluate(model: torch.nn.Module, criterion: torch.nn.Module,
+             data_loader: Iterable, device: torch.device, args=None):
+    mode = getattr(args, 'mode', 'sdf')
+    pc_weight          = getattr(args, 'pc_weight', 1.0)
+    patch_weight       = getattr(args, 'patch_weight', 1.0)
+    consistency_weight = getattr(args, 'consistency_weight', 1.0)
+    chamfer_subsample  = getattr(args, 'chamfer_subsample', 2048)
+
+    model.eval()
+    metric_logger = misc.MetricLogger(delimiter="  ")
+    header = 'Val:'
+
+    for points, labels, surface, closest, _, _ in metric_logger.log_every(data_loader, 20, header):
+        points  = points.to(device, non_blocking=True)
+        labels  = labels.to(device, non_blocking=True)
+        surface = surface.to(device, non_blocking=True)
+        if closest is not None:
+            closest = closest.to(device, non_blocking=True)
+
+        n_query    = points.shape[1]
+        points_all = torch.cat([points, surface], dim=1)
+
+        if mode == 'sdf':
+            out = model(surface, points_all, decoder_names=['sdf'])
+            sdf = out['outputs']['sdf'].squeeze(-1)
+
+            loss_vol     = criterion(sdf[:, :1024],     labels[:, :1024])
+            loss_near    = criterion(sdf[:, 1024:2048], labels[:, 1024:2048])
+            loss_surface = sdf[:, 2048:].abs().mean()
+            loss         = loss_vol + 10 * loss_near + loss_surface
+
+            threshold = 0
+            metric_logger.update(loss=loss.item(), loss_vol=loss_vol.item(),
+                                  loss_near=loss_near.item(), loss_surface=loss_surface.item(),
+                                  vol_iou=calc_iou(sdf[:, :1024],     labels[:, :1024],     threshold).item(),
+                                  near_iou=calc_iou(sdf[:, 1024:2048], labels[:, 1024:2048], threshold).item())
+
+        elif mode == 'pc':
+            out = model(surface, points_all, decoder_names=['pc'])
+            pc  = out['outputs']['pc'][:, :n_query]
+
+            loss_pc = F.mse_loss(points + pc, closest)
+            metric_logger.update(loss=loss_pc.item(), loss_pc=loss_pc.item())
+
+        elif mode == 'patch':
+            out  = model(surface, decoder_names=['patch'])
+            gen  = out['outputs']['patch']                         # [B, N*K, 3]
+            loss = chamfer_loss(gen, surface.float(), n_subsample=chamfer_subsample)
+            metric_logger.update(loss=loss.item(), loss_chamfer=loss.item())
+
+        elif mode == 'joint':
+            out = model(surface, points_all, decoder_names=['sdf', 'patch'])
+            x   = out['x']
+            sdf = out['outputs']['sdf'].squeeze(-1)
+            gen = out['outputs']['patch']
+
+            loss_vol     = criterion(sdf[:, :1024],     labels[:, :1024])
+            loss_near    = criterion(sdf[:, 1024:2048], labels[:, 1024:2048])
+            loss_surface = sdf[:, 2048:].abs().mean()
+            loss_patch   = chamfer_loss(gen, surface.float(), n_subsample=chamfer_subsample)
+
+            loss = loss_vol + 10 * loss_near + loss_surface + patch_weight * loss_patch
+
+            if consistency_weight > 0:
+                idx = torch.randperm(gen.shape[1], device=gen.device)[:chamfer_subsample]
+                consistency_sdf  = getattr(model, 'module', model).decode('sdf', x, gen[:, idx]).squeeze(-1)
+                loss_consistency = consistency_sdf.abs().mean()
+                loss = loss + consistency_weight * loss_consistency
+            else:
+                loss_consistency = None
+
+            threshold = 0
+            update_kwargs = dict(loss=loss.item(), loss_vol=loss_vol.item(),
+                                 loss_near=loss_near.item(), loss_surface=loss_surface.item(),
+                                 loss_chamfer=loss_patch.item(),
+                                 vol_iou=calc_iou(sdf[:, :1024],     labels[:, :1024],     threshold).item(),
+                                 near_iou=calc_iou(sdf[:, 1024:2048], labels[:, 1024:2048], threshold).item())
+            if loss_consistency is not None:
+                update_kwargs['loss_consistency'] = loss_consistency.item()
+            metric_logger.update(**update_kwargs)
+
+    metric_logger.synchronize_between_processes()
+    print("Val stats:", metric_logger)
+    return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
+
+
+def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
+                    data_loader: Iterable, optimizer: torch.optim.Optimizer,
+                    device: torch.device, epoch: int, loss_scaler, max_norm: float = 0,
+                    log_writer=None, args=None):
+    mode = getattr(args, 'mode', 'sdf')
+    pc_weight          = getattr(args, 'pc_weight', 1.0)
+    patch_weight       = getattr(args, 'patch_weight', 1.0)
+    consistency_weight = getattr(args, 'consistency_weight', 1.0)
+    chamfer_subsample  = getattr(args, 'chamfer_subsample', 2048)
+
+    model.train(True)
+    metric_logger = misc.MetricLogger(delimiter="  ")
+    metric_logger.add_meter('lr', misc.SmoothedValue(window_size=1, fmt='{value:.6f}'))
+    header = 'Epoch: [{}]'.format(epoch)
+    print_freq = 20
+
+    accum_iter = args.accum_iter
+    optimizer.zero_grad()
+
+    if log_writer is not None:
+        print('log_dir: {}'.format(log_writer.log_dir))
+
+    for data_iter_step, (points, labels, surface, closest, _, _) in enumerate(
+            metric_logger.log_every(data_loader, print_freq, header)):
+
+        if data_iter_step % accum_iter == 0:
+            lr_sched.adjust_learning_rate(optimizer, data_iter_step / len(data_loader) + epoch, args)
+
+        points  = points.to(device, non_blocking=True)
+        labels  = labels.to(device, non_blocking=True)
+        surface = surface.to(device, non_blocking=True)
+        if closest is not None:
+            closest = closest.to(device, non_blocking=True)
+
+        n_query = points.shape[1]
+
+        with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=False):
+
+            # ---- SDF-only ------------------------------------------------
+            if mode == 'sdf':
+                points_all = torch.cat([points, surface], dim=1)
+
+                out = model(surface, points_all, decoder_names=['sdf'])
+                x   = out['x']
+                sdf = out['outputs']['sdf'].squeeze(-1)
+
+                loss_vol, loss_near, loss_surface = _sdf_losses(sdf, labels, criterion)
+                loss = loss_vol + 10 * loss_near + loss_surface
+
+            # ---- PC-only (displacement) ----------------------------------
+            elif mode == 'pc':
+                points_all = torch.cat([points, surface], dim=1)
+
+                out = model(surface, points_all, decoder_names=['pc'])
+                pc  = out['outputs']['pc'][:, :n_query]        # [B, N, 3]
+
+                predicted_points = points + pc                 # [B, N, 3]
+                loss_pc = F.mse_loss(predicted_points, closest)
+                loss    = pc_weight * loss_pc
+
+            # ---- Patch (capsule/AtlasNet) ---------------------------------
+            elif mode == 'patch':
+                out  = model(surface, decoder_names=['patch'])
+                gen  = out['outputs']['patch']                 # [B, N*K, 3]
+                loss = chamfer_loss(gen, surface.float(), n_subsample=chamfer_subsample)
+
+            # ---- Joint (SDF + patch) -------------------------------------
+            elif mode == 'joint':
+                points_all = torch.cat([points, surface], dim=1)
+
+                out = model(surface, points_all, decoder_names=['sdf', 'patch'])
+                x   = out['x']
+                sdf = out['outputs']['sdf'].squeeze(-1)        # [B, N_all]
+                gen = out['outputs']['patch']                  # [B, N*K, 3]
+
+                loss_vol, loss_near, loss_surface = _sdf_losses(sdf, labels, criterion)
+                loss_patch = chamfer_loss(gen, surface.float(), n_subsample=chamfer_subsample)
+
+                loss = loss_vol + 10 * loss_near + loss_surface + patch_weight * loss_patch
+
+                if consistency_weight > 0:
+                    idx = torch.randperm(gen.shape[1], device=gen.device)[:chamfer_subsample]
+                    consistency_sdf  = getattr(model, 'module', model).decode('sdf', x, gen[:, idx]).squeeze(-1)
+                    loss_consistency = consistency_sdf.abs().mean()
+                    loss = loss + consistency_weight * loss_consistency
+                else:
+                    loss_consistency = None
+
+            else:
+                raise ValueError(f"Unknown mode '{mode}'. Expected 'sdf', 'pc', 'patch', or 'joint'.")
+
+        loss_value = loss.item()
+
+        if not math.isfinite(loss_value):
+            print("Loss is {}, stopping training".format(loss_value))
+            sys.exit(1)
+
+        loss /= accum_iter
+        loss_scaler(loss, optimizer, clip_grad=max_norm,
+                    parameters=model.parameters(), create_graph=False,
+                    update_grad=(data_iter_step + 1) % accum_iter == 0)
+        if (data_iter_step + 1) % accum_iter == 0:
+            optimizer.zero_grad()
+
+        torch.cuda.synchronize()
+
+        metric_logger.update(loss=loss_value)
+
+        if mode in ('sdf', 'joint'):
+            metric_logger.update(loss_vol=loss_vol.item())
+            metric_logger.update(loss_near=loss_near.item())
+            metric_logger.update(loss_surface=loss_surface.item())
+
+        if mode == 'pc':
+            metric_logger.update(loss_pc=loss_pc.item())
+
+        if mode in ('patch', 'joint'):
+            metric_logger.update(loss_chamfer=loss_value if mode == 'patch' else loss_patch.item())
+
+        if mode == 'joint' and loss_consistency is not None:
+            metric_logger.update(loss_consistency=loss_consistency.item())
+
+        max_lr = max(group["lr"] for group in optimizer.param_groups)
+        metric_logger.update(lr=max_lr)
+
+        loss_value_reduce = misc.all_reduce_mean(loss_value)
+        if log_writer is not None and (data_iter_step + 1) % accum_iter == 0:
+            epoch_1000x = int((data_iter_step / len(data_loader) + epoch) * 1000)
+            log_writer.add_scalar('loss', loss_value_reduce, epoch_1000x)
+            log_writer.add_scalar('lr', max_lr, epoch_1000x)
+
+    metric_logger.synchronize_between_processes()
+    print("Averaged stats:", metric_logger)
+    return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
