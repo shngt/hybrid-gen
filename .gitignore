@@ -47,3 +47,6 @@ data/
 # Checkpoints and generated outputs
 *.pth
 *.pt
+
+# Tensorboard runs (machine-specific)
+tb_runs/

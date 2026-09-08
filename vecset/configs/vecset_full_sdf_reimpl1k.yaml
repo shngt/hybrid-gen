@@ -1,0 +1,32 @@
+# VecSet SDF-only, aligned to the sp53252 reimplementation recipe for a fair
+# reproduction. Matches their shp1 run: point-query arch, blr 5e-5, warmup 5,
+# 1000 epochs, no eikonal, aug ON, fp32-outer. eff batch 224 -> lr 4.38e-5
+# (their exact eff batch). batch 14 x accum 2 x 8 nodes = 224: batch 28 x accum 1
+# OOMs on the 95GB GH200 for this 430M SDF model, so we split it via accumulation
+# (optimization-identical, no batchnorm). Uses their exact data split
+# (sorted-glob last-10%) ported to our synset layout so eval is honest.
+model:
+  arch: point_vec1024x32_dim1024_depth24_nb
+  point_cloud_size: 8192
+  use_checkpoint: true
+  use_normals: false
+decoder:
+  active: [sdf]
+  use_eikonal: false
+  use_consistency: false
+  gt_pc_size: 8192
+train:
+  epochs: 1000
+  warmup_epochs: 5
+  batch_size: 14
+  accum_iter: 2
+optimizer:
+  blr: 5.0e-5
+  weight_decay: 0.05
+data:
+  folder: /scratch/09030/shngt/3d_joint_rep/data/shapenet_npz_spher
+  train_csv: /scratch/09030/shngt/3d_joint_rep/data/shapenet_npz_spher/shapenet_train_reimplsplit.csv
+  val_csv: /scratch/09030/shngt/3d_joint_rep/data/shapenet_npz_spher/shapenet_val_reimplsplit.csv
+  augment: true
+output_dir: output/ae/vecset_full_sdf_reimpl1k
+log_dir: output/ae/vecset_full_sdf_reimpl1k

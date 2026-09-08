@@ -18,4 +18,7 @@ except ImportError:
     pass  # torch_cluster not available; VecSet architectures disabled
 
 from .pointnet_ae import pointnet_deepsdf
-from .rectified_flow import RectifiedFlow
+try:
+    from .rectified_flow import RectifiedFlow
+except ImportError:
+    pass  # rectified_flow module removed from working tree; flow disabled

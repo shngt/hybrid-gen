@@ -1,0 +1,32 @@
+# VecSet PC-only (patch/Chamfer capsule), aligned to sp53252 reimpl recipe.
+# Matches their patch1 run: patch decoder, Chamfer to surface, blr 5e-5,
+# warmup 5, 1000 epochs, aug ON. batch 16 x 8 nodes x accum 1 = eff 128 ->
+# lr 2.5e-5 (their exact eff batch). Their exact data split.
+model:
+  arch: point_vec1024x32_dim1024_depth24_nb_patch_pc
+  point_cloud_size: 8192
+  use_checkpoint: true
+  use_normals: false
+decoder:
+  active: [pc]
+  lambda_pc: 1.0
+  use_eikonal: false
+  use_consistency: false
+  pc_decoder_layers: 2
+  num_pc_points: 8192
+  gt_pc_size: 8192
+train:
+  epochs: 1000
+  warmup_epochs: 5
+  batch_size: 16
+  accum_iter: 1
+optimizer:
+  blr: 5.0e-5
+  weight_decay: 0.05
+data:
+  folder: /scratch/09030/shngt/3d_joint_rep/data/shapenet_npz_spher
+  train_csv: /scratch/09030/shngt/3d_joint_rep/data/shapenet_npz_spher/shapenet_train_reimplsplit.csv
+  val_csv: /scratch/09030/shngt/3d_joint_rep/data/shapenet_npz_spher/shapenet_val_reimplsplit.csv
+  augment: true
+output_dir: output/ae/vecset_full_pc_reimpl1k
+log_dir: output/ae/vecset_full_pc_reimpl1k

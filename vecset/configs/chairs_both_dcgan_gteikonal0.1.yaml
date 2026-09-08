@@ -1,0 +1,54 @@
+model:
+  arch: pointnet_deepsdf
+  use_normals: true
+  point_cloud_size: 8192
+  latent_dim: 256
+  enc_dims: [64, 128, 1024]
+  enc_fc_dim: 512
+  sdf_hidden_dim: 512
+  n_sdf_layers: 8
+  sdf_dropout: 0.2
+  sdf_skip_layer: 4
+  pc_hidden_dim: 256
+
+decoder:
+  active: [sdf, pc, occ]
+  sdf_clamp: 0.1
+
+  # Sharper second test of "cross-cons normal channel = noisy learned eikonal".
+  # Identical to chairs_both_dcgan EXCEPT use_eikonal=true, lambda_eikonal=0.1
+  # (no cross-cons). If GT-eikonal matches/beats cross-cons on SDF Chamfer,
+  # cross-cons's win is well-explained as a noisy learned eikonal. If GT-eikonal
+  # underperforms cross-cons, there's something else — cross-cons aligns to
+  # PC-decoder-predicted normals at PC-decoder-predicted positions, which may
+  # also help fix encoder/decoder misalignments.
+  use_consistency: false
+  use_eikonal: true
+  lambda_eikonal: 0.1
+
+  lambda_pc: 1.0
+  lambda_normal_pc: 0.1
+  num_pc_points: 8192
+  gt_pc_size: 8192
+  voxel_resolution: 64
+  voxel_base_channels: 64
+  occ_decoder_type: dcgan
+  lambda_occ: 1.0
+
+  sdf_occ_consistency_start_epoch: 9999  # disabled
+
+train:
+  epochs: 1000
+  batch_size: 32
+  accum_iter: 2
+
+optimizer:
+  blr: 5.0e-4
+  weight_decay: 1.0e-4
+
+data:
+  folder: /mnt/LIVELAB_NAS/shashank/3d_joint_rep/data/shapenet_npz
+  augment: false
+
+output_dir: output/ae/chairs_both_dcgan_gteikonal0.1
+log_dir: output/ae/chairs_both_dcgan_gteikonal0.1

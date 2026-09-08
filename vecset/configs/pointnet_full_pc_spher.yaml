@@ -1,0 +1,36 @@
+# PointNet+DeepSDF, PC-only, full ShapeNet (spher, 55 synsets), no consistency.
+# Companion to vecset_full_pc_ld32_noeik_midlr_spher_aug. augment OFF
+# (PointNet is canonical-frame). See pointnet_full_sdf_spher.yaml for rationale.
+model:
+  arch: pointnet_deepsdf
+  point_cloud_size: 8192
+  use_checkpoint: false
+  use_normals: false
+  latent_dim: 256
+  enc_dims: [64, 128, 1024]
+  enc_fc_dim: 512
+  sdf_hidden_dim: 512
+  n_sdf_layers: 8
+  sdf_dropout: 0.2
+  sdf_skip_layer: 4
+  pc_hidden_dim: 256
+decoder:
+  active: [pc]
+  lambda_pc: 1.0
+  use_eikonal: false
+  use_consistency: false
+  num_pc_points: 8192
+  gt_pc_size: 8192
+train:
+  epochs: 150
+  warmup_epochs: 5
+  batch_size: 32
+  accum_iter: 2
+optimizer:
+  blr: 5.0e-4
+  weight_decay: 1.0e-4
+data:
+  folder: /scratch/09030/shngt/3d_joint_rep/data/shapenet_npz_spher
+  augment: false
+output_dir: output/ae/pointnet_full_pc_spher
+log_dir: output/ae/pointnet_full_pc_spher

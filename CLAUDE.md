@@ -9,6 +9,7 @@ Ablations: decoder combos (SDF/PC/both/+occ), input (xyz vs surfel), consistency
 conda activate vecset && cd vecset   # Python 3.11, PyTorch 2.6+cu124, SDPA
 pip install -e .                     # editable install (needed once, enables imports from subdirs)
 ```
+**On HPC (Vista, Stampede3, etc.) the `vecset` env does not exist — use `vedit` instead** (Python 3.11, PyTorch 2.6+cu126).
 
 ## Data
 - Preprocessed `.npz`: `../data/shapenet_npz/03001627/<model_id>.npz`
@@ -102,6 +103,21 @@ Three active runs from this thread:
 - `chairs_both_dcgan_flowmanifold_logithinge100_cross100_wt0.5_resume50` — fix_logit, train-shape + flow-manifold cons. Reaches CD-vs-GT 5.16 at ep999 (vs baseline 3.48). Residual gap is a **transient catastrophic collapse** at ep450–500 affecting ~14% of val shapes, then recovers — opposite of overfitting.
 - `chairs_both_dcgan_flowmanifold_logithinge100_cross100_wt0.5_synthonly` — train-shape cons OFF, manifold cons only. Tests whether moving consistency to synthetic latents avoids the collapse.
 - `chairs_both_dcgan_logithinge100_cross100_wt0.5_trainonly` — control: train-shape cons ON, manifold OFF. Should reproduce fix_logit's collapse if train-shape branch is the destabiliser.
+
+### Recent ablations evaluated 2026-05-01 (val split = 677 chairs, NOT comparable to 413-shape table above)
+| Config | PC CD mean / med | SDF CD mean / med (mc 256³) | Mesh fail | Occ IoU mean / med |
+|--------|------------------|------------------------------|-----------|--------------------|
+| `chairs_both_dcgan_gteikonal0.1` (λ_eikonal=0.1, no cons) | 2.92 / 2.01 | **125.7 / 24.6** ⚠️ | **16/677** | 0.617 / 0.667 |
+| `chairs_both_dcgan_cross100_wt0.5_lambdanormal0_bs64` (cross-cons λ=0.5 from ep100, λ_normal_pc=0, bs=64) | 2.91 / 2.03 | 26.1 / 3.59 | 0/677 | 0.617 / 0.662 |
+
+Findings:
+- **λ_eikonal=0.1 is ~100× too high.** 16/677 shapes have no zero crossing on a 256³ grid — SDF entirely positive or negative. Of the rest, median CD 24.6 vs healthy ~3.5. Training metrics didn't catch this: `val_pred_neg_frac=0.271`, `val_sdf_sign_err=0.247` looked normal at ep999. Diagnostic is `train_loss_eikonal=0.42` — model couldn't satisfy ‖∇SDF‖≈1 at this capacity, so optimizer pushed the field into eikonal-flavored shapes that lose the zero level set. PC and occ heads unaffected (don't depend on the SDF level set).
+- **`lambda_normal_pc=0` and `batch_size=64` are both safe knobs.** Removing PC normal-alignment loss didn't hurt PC (2.91 ≈ baseline cross-cons 2.85–2.96 on the older split); doubling batch size to 64 trains fine.
+- **PC and occ decoders are de-facto unaffected by SDF disasters** — both runs are PC≈2.91, IoU≈0.617. Shared encoder is rich enough that downstream heads survive even when SDF is in trouble.
+
+Caveats:
+- The new 677-shape val split (all chairs in `shapenet_val.csv`) gives larger CD std numbers than the older 413-shape split used in the main table — don't compare across tables.
+- Eval JSON files: `output/ae/<run>/{eval_mesh_r256_val.json, eval_pc_val.json, eval_occ_r64_val.json}`.
 
 ## Code notes (2026-05-01)
 - `engines/engine_ae.py` dispatches on `decoder.sdf_occ_consistency_type`: `chamfer` (surface-face Chamfer+normal), `margin` (hinge-on-sign), `deadzone` (margin with dead zone near boundary), `l2` (direct L2 between two SDF outputs — requires `occ_loss_type: sdf_l1/sdf_l2`). Margin/deadzone controlled by `sdf_occ_margin{,_n_samples,_sharpness,_detach_sdf}`.

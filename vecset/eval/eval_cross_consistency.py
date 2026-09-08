@@ -46,6 +46,8 @@ def main():
     parser.add_argument('--resolution', type=int, default=128)
     parser.add_argument('--n_points', type=int, default=2048)
     parser.add_argument('--data_folder', default=None)
+    parser.add_argument('--val_csv', default=None, help='Explicit val split CSV')
+    parser.add_argument('--max_shapes', type=int, default=None, help='Cap shapes for speed')
     parser.add_argument('--output_dir', default=None)
     parser.add_argument('--seed', type=int, default=42)
     args = parser.parse_args()
@@ -82,9 +84,11 @@ def main():
         surface_size=sdf_cfg.model.point_cloud_size,
         gt_pc_size=args.n_points,
         dataset_folder=data_folder,
+        csv_path=args.val_csv,
         augment=False,
     )
-    print(f"Val set: {len(dataset)} shapes")
+    n_eval = min(len(dataset), args.max_shapes) if args.max_shapes else len(dataset)
+    print(f"Val set: {len(dataset)} shapes; evaluating {n_eval}")
 
     sdf_use_normals = sdf_cfg.model.use_normals
     pc_use_normals = pc_cfg.model.use_normals
@@ -94,7 +98,7 @@ def main():
     n_skipped = 0
 
     with torch.no_grad():
-        for i in tqdm(range(len(dataset)), desc='Cross-model consistency'):
+        for i in tqdm(range(n_eval), desc='Cross-model consistency'):
             torch.cuda.empty_cache()
             batch = dataset[i]
             surface = batch[2].unsqueeze(0).to(device)       # [1, S, 3]
@@ -129,7 +133,7 @@ def main():
         'pc_ckpt': args.pc_ckpt,
         'n_evaluated': len(arr),
         'n_skipped': n_skipped,
-        'skip_rate': n_skipped / len(dataset),
+        'skip_rate': n_skipped / n_eval,
         'cd_consistency_mean': float(arr.mean()),
         'cd_consistency_median': float(np.median(arr)),
         'cd_consistency_std': float(arr.std()),

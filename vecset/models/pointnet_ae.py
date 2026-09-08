@@ -527,7 +527,8 @@ def pointnet_deepsdf(pc_size=8192, num_pc_points=8192, use_checkpoint=False,
                      sdf_dropout=0.2, sdf_skip_layer=4, pc_hidden_dim=256,
                      voxel_resolution=0, voxel_base_channels=256,
                      voxel_bottleneck_channels=4,
-                     occ_decoder_type='none', use_dec_projections=False):
+                     occ_decoder_type='none', use_dec_projections=False,
+                     qk_norm=False):  # absorbed for API parity; PointNet has no attention
     """Fully configurable PointNet + DeepSDF autoencoder."""
     return PointNetAutoEncoder(
         latent_dim=latent_dim, enc_dims=tuple(enc_dims),

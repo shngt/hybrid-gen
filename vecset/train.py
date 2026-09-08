@@ -118,6 +118,7 @@ def main(cfg, epoch_callback=None):
         voxel_bottleneck_channels=getattr(cfg.decoder, 'voxel_bottleneck_channels', 4),
         occ_decoder_type=getattr(cfg.decoder, 'occ_decoder_type', 'none'),
         use_dec_projections=getattr(cfg.model, 'use_dec_projections', False),
+        qk_norm=getattr(cfg.model, 'qk_norm', False),
     )
     # pc_decoder_layers only used by VecSet cross-attn PC decoder
     # if 'xattn_pc' in cfg.model.arch:
