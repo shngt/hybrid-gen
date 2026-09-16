@@ -39,7 +39,31 @@ Our watertight set (`shapenet_npz_spher`, 538G) only if continuing the watertigh
 decontaminated eval split used by all consistency/OOD comparisons) is an intersection and must travel.
 Point eval scripts at it, e.g. `--csv $REPO/splits/shapenet_val_common_clean.csv`.
 
-## 4. Environment — rebuild on LS6 (x86_64)
+## 4. Environment — DONE (reused `vset`, not `vedit`)
+**What actually happened (2026-09-08):** `$WORK` was at 98.8% of its 3M-file quota, so
+creating a new env there fails. The existing `vset` env already had the expensive compiled
+x86_64 pieces (torch 2.8.0+cu128, pytorch3d 0.7.9, torch_cluster 1.6.3), so only PyMCubes,
+objaverse, tensorboard and ninja were added. Snapshot: `requirements-ls6.txt`.
+```bash
+source /work/09030/shngt/ls6/anaconda3/etc/profile.d/conda.sh && conda activate vset
+```
+`pip install -e .` from `vecset/` does NOT work — there is no `setup.py`. Run scripts from
+their own directory, or set `PYTHONPATH`.
+
+**flash-attn** needs a source build on LS6: the official wheels require GLIBC 2.32 and LS6
+(Rocky 8) has 2.28, and flash-attn's `setup.py` silently *downloads* that same bad wheel
+unless forced. Recipe (~8 min on a CPU node):
+```bash
+module load gcc/12.2.0 cuda/12.8
+FLASH_ATTENTION_FORCE_BUILD=TRUE FLASH_ATTN_CUDA_ARCHS=80 MAX_JOBS=48 \
+  pip wheel "flash-attn==2.8.3" --no-build-isolation --no-deps --no-cache-dir -w ./wheel
+```
+It is optional: both `models/utils.py` fall back to SDPA, and measurement showed flash-attn
+changes neither step time nor memory for this model.
+
+<details><summary>Original plan (superseded)</summary>
+
+### Environment — rebuild on LS6 (x86_64)
 No env spec is committed; regenerate from the working Vista env, then rebuild:
 ```bash
 # on Vista (vedit active):
@@ -52,6 +76,7 @@ pip install -r reqs.txt        # trimesh, scikit-image, scipy, einops, objaverse
 cd hybrid-gen/vecset && pip install -e .
 ```
 `mesh2sdf` (GPU) is only needed to *generate* new SDF data, not for recon/consistency eval.
+</details>
 
 ## 5. OOD sets — regenerate on LS6 (no transfer)
 ```bash
@@ -67,6 +92,20 @@ python recon_gt_reimpl.py --model point_vec1024x32_dim1024_depth24_nb \
   --ckpt $SCRATCH/reimpl_ckpts/shp1/checkpoint-765.pth --resolution 128 --out /tmp/sanity.json
 ```
 Expect SDF median CD ≈ 0.85 (×10³) if the transfer + env are correct.
+
+## Gotchas found during the migration
+- **Split CSVs** now travel in `splits/` (see above). Before that they were absent on LS6 —
+  `/scratch/09030/shngt/3d_joint_rep/` does not exist here — which silently broke every eval
+  script's default `--csv`. Pass `--csv $REPO/splits/shapenet_val_common_clean.csv`.
+- **Some LS6 nodes boot without the BeeGFS mount** (seen on c302-004): `$SCRATCH` silently
+  resolves to a 150G local disk and lmod dies on a missing `lua-posix`. `train_ls6.slurm`
+  checks every allocated node up front. Exclude with `sbatch -x <node>`.
+- **Use `set -e`, not `set -eu`** in SLURM scripts — conda's MKL activation hook references
+  an unbound `MKL_INTERFACE_LAYER` and kills the job.
+- **Set `PYTHONUNBUFFERED=1`** — a job killed on its time limit otherwise loses every
+  buffered log line, which looks exactly like "training never started".
+- **Multi-node needs `torchrun`, not bare `srun`** (see `train_ls6.slurm`); `submit_train.py`
+  is Vista-only (hardcodes `--nproc_per_node=1`, sp53252's conda path, the `gh` queue).
 
 ## Notes
 - LS6 GPUs are A100 (40/80G) vs Vista GH200 (120G): the 400M VecSet fits but you may need smaller batch / larger `accum_iter` to hold the effective batch.
