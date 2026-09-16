@@ -218,6 +218,9 @@ def init_distributed_mode(args):
         args.gpu = int(os.environ['LOCAL_RANK'])
     elif 'SLURM_PROCID' in os.environ:
         args.rank = int(os.environ['SLURM_PROCID'])
+        # world_size was never set here: it stayed at the argparse default of 1,
+        # so a bare `srun -N k` gave init_process_group(world_size=1, rank>0).
+        args.world_size = int(os.environ.get('SLURM_NTASKS', args.world_size))
         args.gpu = args.rank % torch.cuda.device_count()
     else:
         print('Not using distributed mode')

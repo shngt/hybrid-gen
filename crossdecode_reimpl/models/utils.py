@@ -12,7 +12,14 @@ from torch_cluster import fps
 
 import math
 
-from flash_attn import flash_attn_kvpacked_func
+try:
+    from flash_attn import flash_attn_kvpacked_func
+    _HAS_FLASH = True
+except ImportError:
+    # No usable flash-attn build for this platform (LS6 has glibc 2.28; the
+    # official wheels need 2.32). Falls back to SDPA below, which is the same
+    # op since window_size is never set at any call site.
+    _HAS_FLASH = False
 
 def exists(val):
     return val is not None
@@ -69,7 +76,14 @@ class Attention(nn.Module):
         q = rearrange(q, 'b n (h d) -> b n h d', h = h)
         kv = rearrange(kv, 'b n (p h d) -> b n p h d', h = h, p=2)
 
-        out = flash_attn_kvpacked_func(q.bfloat16(), kv.bfloat16(), window_size=(window_size, window_size))
+        if _HAS_FLASH:
+            out = flash_attn_kvpacked_func(q.bfloat16(), kv.bfloat16(), window_size=(window_size, window_size))
+        else:
+            assert window_size == -1, 'SDPA fallback does not implement sliding-window attention'
+            k, v = kv.unbind(dim=2)
+            out = F.scaled_dot_product_attention(
+                q.transpose(1, 2).bfloat16(), k.transpose(1, 2).bfloat16(), v.transpose(1, 2).bfloat16()
+            ).transpose(1, 2)
         out = out.to(x.dtype)
 
         return self.to_out(rearrange(out, 'b n h d -> b n (h d)'))
