@@ -1,5 +1,6 @@
 # Copyright (c) 2025, Biao Zhang.
 
+import contextlib
 import math
 import sys
 from typing import Iterable
@@ -236,10 +237,18 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             sys.exit(1)
 
         loss /= accum_iter
-        loss_scaler(loss, optimizer, clip_grad=max_norm,
-                    parameters=model.parameters(), create_graph=False,
-                    update_grad=(data_iter_step + 1) % accum_iter == 0)
-        if (data_iter_step + 1) % accum_iter == 0:
+        update_grad = (data_iter_step + 1) % accum_iter == 0
+        # DDP all-reduces gradients on EVERY backward. On micro-steps that do not
+        # step the optimizer that sync is pure waste, so suppress it -- otherwise
+        # accum_iter=N costs N full all-reduces per optimizer step instead of one.
+        # nullcontext when single-process (plain nn.Module has no .no_sync).
+        sync_ctx = (model.no_sync() if not update_grad and hasattr(model, 'no_sync')
+                    else contextlib.nullcontext())
+        with sync_ctx:
+            loss_scaler(loss, optimizer, clip_grad=max_norm,
+                        parameters=model.parameters(), create_graph=False,
+                        update_grad=update_grad)
+        if update_grad:
             optimizer.zero_grad()
 
         torch.cuda.synchronize()

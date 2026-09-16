@@ -80,6 +80,10 @@ def get_args_parser():
                         help='path where to tensorboard log')
     parser.add_argument('--device', default='cuda',
                         help='device to use for training / testing')
+    parser.add_argument('--bf16_comm', action='store_true',
+                        help='DDP bf16 gradient-compression hook: halves all-reduce traffic')
+    parser.add_argument('--use_checkpoint', action='store_true',
+                        help='Gradient-checkpoint the 24-layer trunk: ~30%% slower, much less activation memory')
     parser.add_argument('--seed', default=0, type=int)
     parser.add_argument('--resume', default=None,
                         help='resume from checkpoint')
@@ -175,6 +179,9 @@ def main(args):
     )
     
     model = autoencoder.__dict__[args.model](pc_size=args.point_cloud_size)
+    if args.use_checkpoint:
+        model.use_checkpoint = True
+        print('gradient checkpointing: ON')
 
     model.to(device)
 
@@ -196,8 +203,16 @@ def main(args):
     print("effective batch size: %d" % eff_batch_size)
 
     if args.distributed:
-        model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[args.gpu], find_unused_parameters=False)
+        # static_graph=True is required when the trunk is activation-checkpointed,
+        # else DDP raises 'Expected to mark a variable ready only once'.
+        model = torch.nn.parallel.DistributedDataParallel(
+            model, device_ids=[args.gpu], find_unused_parameters=False,
+            static_graph=args.use_checkpoint)
         model_without_ddp = model.module
+        if args.bf16_comm:
+            from torch.distributed.algorithms.ddp_comm_hooks import default_hooks as ddp_hooks
+            model.register_comm_hook(state=None, hook=ddp_hooks.bf16_compress_hook)
+            print('DDP comm hook: bf16_compress (all-reduce traffic halved)')
 
     # # build optimizer with layer-wise lr decay (lrd)
     # param_groups = lrd.param_groups_lrd(model_without_ddp, args.weight_decay,

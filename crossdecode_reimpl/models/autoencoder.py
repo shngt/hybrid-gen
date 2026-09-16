@@ -2,6 +2,7 @@
 
 import torch
 import torch.nn as nn
+from torch.utils.checkpoint import checkpoint
 
 from torch_cluster import fps
 
@@ -51,6 +52,7 @@ class VecSetAutoEncoder(nn.Module):
         super().__init__()
 
         queries_dim = dim
+        self.use_checkpoint = False   # set post-construction; trades ~30% step time for activation memory
         self.depth = depth
         self.num_inputs = num_inputs
         self.num_latents = num_latents
@@ -110,8 +112,12 @@ class VecSetAutoEncoder(nn.Module):
         if self.query_type == 'learnable':
             x = x + self.latents.weight[None]
         for self_attn, self_ff in self.layers:
-            x = self_attn(x) + x
-            x = self_ff(x) + x
+            if self.use_checkpoint and self.training:
+                x = checkpoint(lambda _x, _f=self_attn: _f(_x) + _x, x, use_reentrant=False)
+                x = checkpoint(lambda _x, _f=self_ff:   _f(_x) + _x, x, use_reentrant=False)
+            else:
+                x = self_attn(x) + x
+                x = self_ff(x) + x
         return x
 
     def decode(self, decoder_name, x, queries):
