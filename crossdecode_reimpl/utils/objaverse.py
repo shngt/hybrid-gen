@@ -46,6 +46,12 @@ class Objaverse(data.Dataset):
         self.npz_folder = dataset_folder
 
         all_files = sorted(glob.glob(os.path.join(dataset_folder, '**', '*.npz'), recursive=True))
+        # Seeded shuffle => proper category-proportional random 10% val split, and
+        # IDENTICAL across DDP ranks (deterministic seed). Replaces the sorted-glob
+        # tail, which on nested category dirs makes val the alphabetically-last
+        # categories only, and on flat hash-named data is non-stratified.
+        import random as _random
+        _random.Random(1234).shuffle(all_files)
         n_val = max(1, int(0.1 * len(all_files)))
         if split == 'train':
             split_files = all_files[:-n_val]
