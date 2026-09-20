@@ -8,8 +8,13 @@
 #SBATCH -o /scratch/09030/shngt/3d_joint_rep/hybrid-gen/crossdecode_reimpl/output/shp_v2_sdf1/slurm_%j.out
 #SBATCH -e /scratch/09030/shngt/3d_joint_rep/hybrid-gen/crossdecode_reimpl/output/shp_v2_sdf1/slurm_%j.err
 # SDF-only VecSet on shapenet_v2_sdf (new data, seeded-shuffle split), shp1 recipe.
-# 1 gb node = 4x GB200(189G); batch 64 x 4 GPU = effective 256 (blr 5e-5 -> lr 5e-5).
-# gb caps at 12h/job -> AUTO-RESUMES from newest checkpoint each submission.
+# 1 gb node = 4x GB200(189G); batch 32 x accum 2 x 4 GPU = effective 256 (blr 5e-5 -> lr 5e-5).
+#   (batch 64 runs but peaks 180/189G single-GPU -> no DDP headroom; 32 peaks ~93G.)
+# REQUIRES a Blackwell-capable env: torch>=2.7/cu12.8+ (here 2.13/cu132, arch sm_100) AND
+#   torch_cluster rebuilt WITH cuda: FORCE_CUDA=1 TORCH_CUDA_ARCH_LIST="9.0;10.0" nvcc>=13
+#   pip install torch_cluster --force-reinstall --no-build-isolation --no-deps
+#   (a plain reinstall builds CPU-only -> "Not compiled with CUDA support" at fps).
+# Measured: ~0.27 s/step, ~1.65 min/epoch -> 1000 ep ~27.5h. gb caps 12h/job -> AUTO-RESUME.
 set -eu
 source /home1/09030/shngt/work/miniconda3/etc/profile.d/conda.sh
 conda activate vedit
@@ -36,8 +41,8 @@ torchrun --standalone --nproc_per_node=4 \
         --output_dir $OUT --log_dir $OUT \
         --num_workers 32 \
         --point_cloud_size 8192 \
-        --batch_size 64 \
-        --accum_iter 1 \
+        --batch_size 32 \
+        --accum_iter 2 \
         --epochs 1000 \
         --blr 5e-5 \
         --warmup_epochs 5 \
