@@ -73,10 +73,21 @@ class Objaverse(data.Dataset):
                 near_points = data['near_points']
                 near_sdf = data['near_sdf']
                 near_closest = data['near_closest_pt'] if 'near_closest_pt' in data else None
-                surface = data['surface_points'] 
+                surface = data['surface_points']
         except Exception as e:
             idx = np.random.randint(self.__len__())
             return self.__getitem__(idx)
+
+        # Mesh-free closest targets for the 'pc' decoder: nearest surface SAMPLE,
+        # stored as int32 indices in a parallel <folder>_closest dir. Reconstruct
+        # against the FULL surface_points (before the encoder-input subsample below).
+        if vol_closest is None:
+            cpath = os.path.join(self.npz_folder.rstrip('/') + '_closest',
+                                 os.path.relpath(npz_path, self.npz_folder))
+            if os.path.exists(cpath):
+                with np.load(cpath) as cd:
+                    vol_closest = surface[cd['vol_closest_idx']]
+                    near_closest = surface[cd['near_closest_idx']]
 
         if self.surface_sampling:
             ind = np.random.default_rng().choice(surface.shape[0], self.surface_size, replace=False)

@@ -94,8 +94,16 @@ def evaluate(model: torch.nn.Module, criterion: torch.nn.Module,
             out = model(surface, points_all, decoder_names=['pc'])
             pc  = out['outputs']['pc'][:, :n_query]
 
-            loss_pc = F.mse_loss(points + pc, closest)
-            metric_logger.update(loss=loss_pc.item(), loss_pc=loss_pc.item())
+            # L1 + near-upweight, mirroring the SDF head (vol=first half, near=second).
+            # L1 is range-robust so tiny near-surface displacements aren't drowned
+            # out by the large vol displacements under a global (vol+near) query set.
+            pred = points + pc
+            S = n_query // 2
+            loss_vol_pc  = F.l1_loss(pred[:, :S],     closest[:, :S])
+            loss_near_pc = F.l1_loss(pred[:, S:2*S],  closest[:, S:2*S])
+            loss_pc = loss_vol_pc + 10 * loss_near_pc
+            metric_logger.update(loss=loss_pc.item(), loss_pc=loss_pc.item(),
+                                  loss_vol_pc=loss_vol_pc.item(), loss_near_pc=loss_near_pc.item())
 
         elif mode == 'patch':
             out  = model(surface, decoder_names=['patch'])
@@ -196,7 +204,13 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                 pc  = out['outputs']['pc'][:, :n_query]        # [B, N, 3]
 
                 predicted_points = points + pc                 # [B, N, 3]
-                loss_pc = F.mse_loss(predicted_points, closest)
+                # L1 + near-upweight (vol=first half, near=second), mirroring SDF head:
+                # range-robust so small near-surface displacements get real gradient
+                # despite the large vol displacements in the global query set.
+                S = n_query // 2
+                loss_vol_pc  = F.l1_loss(predicted_points[:, :S],    closest[:, :S])
+                loss_near_pc = F.l1_loss(predicted_points[:, S:2*S], closest[:, S:2*S])
+                loss_pc = loss_vol_pc + 10 * loss_near_pc
                 loss    = pc_weight * loss_pc
 
             # ---- Patch (capsule/AtlasNet) ---------------------------------
