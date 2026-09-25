@@ -78,15 +78,22 @@ class Objaverse(data.Dataset):
             idx = np.random.randint(self.__len__())
             return self.__getitem__(idx)
 
-        # Mesh-free closest targets for the 'pc' decoder: nearest surface SAMPLE,
-        # stored as int32 indices in a parallel <folder>_closest dir. Reconstruct
-        # against the FULL surface_points (before the encoder-input subsample below).
+        # Closest targets for the 'pc' decoder, from a parallel dir. Prefer EXACT
+        # mesh point-to-face (<folder>_p2f, xyz) over the mesh-free index target
+        # (<folder>_closest, int32 idx into surface_points). Reconstruct against the
+        # FULL surface_points (before the encoder-input subsample below).
         if vol_closest is None:
-            cpath = os.path.join(self.npz_folder.rstrip('/') + '_closest',
-                                 os.path.relpath(npz_path, self.npz_folder))
-            if os.path.exists(cpath):
-                with np.load(cpath) as cd:
-                    vol_closest = surface[cd['vol_closest_idx']]
+            base = self.npz_folder.rstrip('/')
+            rel  = os.path.relpath(npz_path, self.npz_folder)
+            p2f  = os.path.join(base + '_p2f', rel)       # exact p2f closest (xyz)
+            idxf = os.path.join(base + '_closest', rel)   # nearest surface sample (idx)
+            if os.path.exists(p2f):
+                with np.load(p2f) as cd:
+                    vol_closest  = cd['vol_closest_pt']
+                    near_closest = cd['near_closest_pt']
+            elif os.path.exists(idxf):
+                with np.load(idxf) as cd:
+                    vol_closest  = surface[cd['vol_closest_idx']]
                     near_closest = surface[cd['near_closest_idx']]
 
         if self.surface_sampling:
