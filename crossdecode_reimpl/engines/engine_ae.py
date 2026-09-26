@@ -101,7 +101,7 @@ def evaluate(model: torch.nn.Module, criterion: torch.nn.Module,
             S = n_query // 2
             loss_vol_pc  = F.l1_loss(pred[:, :S],     closest[:, :S])
             loss_near_pc = F.l1_loss(pred[:, S:2*S],  closest[:, S:2*S])
-            loss_pc = loss_vol_pc + 10 * loss_near_pc
+            loss_pc = loss_vol_pc + 5 * loss_near_pc
             metric_logger.update(loss=loss_pc.item(), loss_pc=loss_pc.item(),
                                   loss_vol_pc=loss_vol_pc.item(), loss_near_pc=loss_near_pc.item())
 
@@ -210,7 +210,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                 S = n_query // 2
                 loss_vol_pc  = F.l1_loss(predicted_points[:, :S],    closest[:, :S])
                 loss_near_pc = F.l1_loss(predicted_points[:, S:2*S], closest[:, S:2*S])
-                loss_pc = loss_vol_pc + 10 * loss_near_pc
+                loss_pc = loss_vol_pc + 5 * loss_near_pc
                 loss    = pc_weight * loss_pc
 
             # ---- Patch (capsule/AtlasNet) ---------------------------------
