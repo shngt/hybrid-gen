@@ -58,6 +58,7 @@ def evaluate(model: torch.nn.Module, criterion: torch.nn.Module,
     mode = getattr(args, 'mode', 'sdf')
     pc_weight          = getattr(args, 'pc_weight', 1.0)
     patch_weight       = getattr(args, 'patch_weight', 1.0)
+    pc_near_weight     = getattr(args, 'pc_near_weight', 5.0)
     consistency_weight = getattr(args, 'consistency_weight', 1.0)
     chamfer_subsample  = getattr(args, 'chamfer_subsample', 2048)
 
@@ -101,7 +102,7 @@ def evaluate(model: torch.nn.Module, criterion: torch.nn.Module,
             S = n_query // 2
             loss_vol_pc  = F.l1_loss(pred[:, :S],     closest[:, :S])
             loss_near_pc = F.l1_loss(pred[:, S:2*S],  closest[:, S:2*S])
-            loss_pc = loss_vol_pc + 5 * loss_near_pc
+            loss_pc = loss_vol_pc + pc_near_weight * loss_near_pc
             metric_logger.update(loss=loss_pc.item(), loss_pc=loss_pc.item(),
                                   loss_vol_pc=loss_vol_pc.item(), loss_near_pc=loss_near_pc.item())
 
@@ -154,6 +155,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     mode = getattr(args, 'mode', 'sdf')
     pc_weight          = getattr(args, 'pc_weight', 1.0)
     patch_weight       = getattr(args, 'patch_weight', 1.0)
+    pc_near_weight     = getattr(args, 'pc_near_weight', 5.0)
     consistency_weight = getattr(args, 'consistency_weight', 1.0)
     chamfer_subsample  = getattr(args, 'chamfer_subsample', 2048)
 
@@ -210,7 +212,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                 S = n_query // 2
                 loss_vol_pc  = F.l1_loss(predicted_points[:, :S],    closest[:, :S])
                 loss_near_pc = F.l1_loss(predicted_points[:, S:2*S], closest[:, S:2*S])
-                loss_pc = loss_vol_pc + 5 * loss_near_pc
+                loss_pc = loss_vol_pc + pc_near_weight * loss_near_pc
                 loss    = pc_weight * loss_pc
 
             # ---- Patch (capsule/AtlasNet) ---------------------------------

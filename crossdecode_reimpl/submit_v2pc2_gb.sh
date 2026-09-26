@@ -47,5 +47,6 @@ torchrun --standalone --nproc_per_node=4 \
         --blr 2.5e-5 \
         --warmup_epochs 5 \
         --clip_grad 0.5 \
+        --pc_near_weight 5 \
         $RESUME
 echo "$(date +%T) chunk done"

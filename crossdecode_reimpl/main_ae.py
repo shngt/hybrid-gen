@@ -40,6 +40,9 @@ def get_args_parser():
                         help='Training mode: sdf, pc (displacement), patch (capsule/AtlasNet), or joint')
     parser.add_argument('--pc_weight', default=1.0, type=float,
                         help='Weight for the PC displacement MSE loss (pc mode)')
+    parser.add_argument('--pc_near_weight', default=5.0, type=float,
+                        help='Upweight for near-surface vs vol in the pc displacement loss '
+                             '(loss_pc = loss_vol_pc + pc_near_weight * loss_near_pc)')
     parser.add_argument('--patch_weight', default=1.0, type=float,
                         help='Weight for the patch Chamfer loss in joint mode')
     parser.add_argument('--consistency_weight', default=1.0, type=float,
