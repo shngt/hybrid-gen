@@ -36,7 +36,7 @@ def get_args_parser():
                         help='Name of model to train')
 
     # Training mode
-    parser.add_argument('--mode', default='sdf', choices=['sdf', 'pc', 'patch', 'joint'],
+    parser.add_argument('--mode', default='sdf', choices=['sdf', 'pc', 'patch', 'joint', 'joint_pc'],
                         help='Training mode: sdf, pc (displacement), patch (capsule/AtlasNet), or joint')
     parser.add_argument('--pc_weight', default=1.0, type=float,
                         help='Weight for the PC displacement MSE loss (pc mode)')

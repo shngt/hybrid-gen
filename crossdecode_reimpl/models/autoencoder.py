@@ -292,6 +292,18 @@ def point_vec1024x32_dim1024_depth24_nb_joint(pc_size=8192):
     )
 
 
+# ---- Joint SDF + GLOBAL-pc (cross-attn displacement, NOT patch) -------------
+# Both heads are cross-attention over the latent set -> same global inductive bias,
+# so the shared latent isn't asked to be a local atlas (patch) and a global field
+# (sdf) at once. This is the decisive test vs the _nb_joint (sdf+patch) model.
+def point_vec1024x32_dim1024_depth24_nb_joint_pc(pc_size=8192):
+    return create_autoencoder(
+        depth=24, dim=1024, M=1024, N=pc_size, query_type='point',
+        bottleneck=NormalizedBottleneck, bottleneck_args={'dim': 1024, 'latent_dim': 32},
+        decoders={'sdf': 1, 'pc': 3},
+    )
+
+
 # ---- Patch (capsule/AtlasNet) models ---------------------------------------
 
 def _make_patch_decoder(dim, num_latents, points_per_patch=16):

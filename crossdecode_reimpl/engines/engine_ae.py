@@ -143,6 +143,29 @@ def evaluate(model: torch.nn.Module, criterion: torch.nn.Module,
                 update_kwargs['loss_consistency'] = loss_consistency.item()
             metric_logger.update(**update_kwargs)
 
+        elif mode == 'joint_pc':
+            out = model(surface, points_all, decoder_names=['sdf', 'pc'])
+            sdf = out['outputs']['sdf'].squeeze(-1)
+            pc  = out['outputs']['pc'][:, :n_query]
+
+            loss_vol     = criterion(sdf[:, :1024],     labels[:, :1024])
+            loss_near    = criterion(sdf[:, 1024:2048], labels[:, 1024:2048])
+            loss_surface = sdf[:, 2048:].abs().mean()
+            pred = points + pc
+            S = n_query // 2
+            loss_vol_pc  = F.l1_loss(pred[:, :S],    closest[:, :S])
+            loss_near_pc = F.l1_loss(pred[:, S:2*S], closest[:, S:2*S])
+            loss_pc = loss_vol_pc + pc_near_weight * loss_near_pc
+            loss = loss_vol + 10 * loss_near + loss_surface + pc_weight * loss_pc
+
+            threshold = 0
+            metric_logger.update(loss=loss.item(), loss_vol=loss_vol.item(),
+                                 loss_near=loss_near.item(), loss_surface=loss_surface.item(),
+                                 loss_pc=loss_pc.item(), loss_vol_pc=loss_vol_pc.item(),
+                                 loss_near_pc=loss_near_pc.item(),
+                                 vol_iou=calc_iou(sdf[:, :1024],     labels[:, :1024],     threshold).item(),
+                                 near_iou=calc_iou(sdf[:, 1024:2048], labels[:, 1024:2048], threshold).item())
+
     metric_logger.synchronize_between_processes()
     print("Val stats:", metric_logger)
     return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
@@ -243,8 +266,23 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                 else:
                     loss_consistency = None
 
+            # ---- Joint (SDF + GLOBAL pc displacement, NOT patch) ----------
+            elif mode == 'joint_pc':
+                points_all = torch.cat([points, surface], dim=1)
+                out = model(surface, points_all, decoder_names=['sdf', 'pc'])
+                sdf = out['outputs']['sdf'].squeeze(-1)        # [B, N_all]
+                pc  = out['outputs']['pc'][:, :n_query]        # [B, N, 3] disp on vol+near
+
+                loss_vol, loss_near, loss_surface = _sdf_losses(sdf, labels, criterion)
+                pred = points + pc
+                S = n_query // 2
+                loss_vol_pc  = F.l1_loss(pred[:, :S],    closest[:, :S])
+                loss_near_pc = F.l1_loss(pred[:, S:2*S], closest[:, S:2*S])
+                loss_pc = loss_vol_pc + pc_near_weight * loss_near_pc
+                loss = loss_vol + 10 * loss_near + loss_surface + pc_weight * loss_pc
+
             else:
-                raise ValueError(f"Unknown mode '{mode}'. Expected 'sdf', 'pc', 'patch', or 'joint'.")
+                raise ValueError(f"Unknown mode '{mode}'. Expected 'sdf', 'pc', 'patch', 'joint', or 'joint_pc'.")
 
         loss_value = loss.item()
 
@@ -271,13 +309,14 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
 
         metric_logger.update(loss=loss_value)
 
-        if mode in ('sdf', 'joint'):
+        if mode in ('sdf', 'joint', 'joint_pc'):
             metric_logger.update(loss_vol=loss_vol.item())
             metric_logger.update(loss_near=loss_near.item())
             metric_logger.update(loss_surface=loss_surface.item())
 
-        if mode == 'pc':
-            metric_logger.update(loss_pc=loss_pc.item())
+        if mode in ('pc', 'joint_pc'):
+            metric_logger.update(loss_pc=loss_pc.item(),
+                                 loss_vol_pc=loss_vol_pc.item(), loss_near_pc=loss_near_pc.item())
 
         if mode in ('patch', 'joint'):
             metric_logger.update(loss_chamfer=loss_value if mode == 'patch' else loss_patch.item())
