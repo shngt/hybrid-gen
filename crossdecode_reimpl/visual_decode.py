@@ -5,7 +5,7 @@ import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt
 from utils.objaverse import Objaverse
 from models import autoencoder as A
 from recon_gt_reimpl import build_grid, extract_mesh_skimage, sample_mesh, chamfer_l2sq
-DEV='cuda'; EP=235; NQ=120000; NV=15000
+DEV="cuda"; EP=250; NQ=120000; NV=15000
 
 def load(name,pth):
     m=A.__dict__[name](pc_size=8192).to(DEV).eval()
@@ -29,7 +29,7 @@ def pc_project(m,x,q,chunk=60000):
 B="/scratch/09030/shngt/3d_joint_rep/hybrid-gen/crossdecode_reimpl/output"
 m_sdf =load('point_vec1024x32_dim1024_depth24_nb',      f"{B}/shp_v2_sdf1/checkpoint-{EP}.pth")
 m_pc  =load('point_vec1024x32_dim1024_depth24_nb_pc',   f"{B}/pc_v2_2/checkpoint-{EP}.pth")
-m_jnt =load('point_vec1024x32_dim1024_depth24_nb_joint_pc',f"{B}/joint_pc_v2_1/checkpoint-{EP}.pth")
+m_jnt =load('point_vec1024x32_dim1024_depth24_nb_joint_pc',f"{B}/joint_pc_v2_2/checkpoint-{EP}.pth")
 
 ds=Objaverse(split='val',sdf_sampling=False,surface_sampling=False,dataset_folder='/scratch/09030/shngt/rotsync/shapenet_v2_sdf',return_sdf=False)
 rng=np.random.default_rng(0)
@@ -77,5 +77,5 @@ for i,(nm,row) in enumerate(rows):
         if i==0: ax.set_title(t,fontsize=11)
         if j==0: ax.text2D(-0.04,0.5,nm,transform=ax.transAxes,fontsize=8,rotation=90,va='center')
 plt.subplots_adjust(left=0.02,right=0.995,top=0.97,bottom=0.01,wspace=0.0,hspace=0.04)
-plt.savefig(f"{B}/visual_decode_ep{EP}.png",dpi=135)
-print("saved",f"{B}/visual_decode_ep{EP}.png",flush=True)
+plt.savefig(f"{B}/visual_decode_5e5_ep{EP}.png",dpi=135)
+print("saved",f"{B}/visual_decode_5e5_ep{EP}.png",flush=True)
