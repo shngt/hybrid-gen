@@ -61,6 +61,8 @@ def evaluate(model: torch.nn.Module, criterion: torch.nn.Module,
     pc_near_weight     = getattr(args, 'pc_near_weight', 5.0)
     consistency_weight = getattr(args, 'consistency_weight', 1.0)
     chamfer_subsample  = getattr(args, 'chamfer_subsample', 2048)
+    lambda_eikonal     = getattr(args, 'lambda_eikonal', 0.1)
+    lambda_normal      = getattr(args, 'lambda_normal', 1.0)
 
     model.eval()
     metric_logger = misc.MetricLogger(delimiter="  ")
@@ -76,7 +78,7 @@ def evaluate(model: torch.nn.Module, criterion: torch.nn.Module,
         n_query    = points.shape[1]
         points_all = torch.cat([points, surface], dim=1)
 
-        if mode == 'sdf':
+        if mode in ('sdf', 'sdf_sobolev'):   # value metrics only; grad terms logged in train
             out = model(surface, points_all, decoder_names=['sdf'])
             sdf = out['outputs']['sdf'].squeeze(-1)
 
@@ -181,6 +183,8 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     pc_near_weight     = getattr(args, 'pc_near_weight', 5.0)
     consistency_weight = getattr(args, 'consistency_weight', 1.0)
     chamfer_subsample  = getattr(args, 'chamfer_subsample', 2048)
+    lambda_eikonal     = getattr(args, 'lambda_eikonal', 0.1)
+    lambda_normal      = getattr(args, 'lambda_normal', 1.0)
 
     model.train(True)
     metric_logger = misc.MetricLogger(delimiter="  ")
@@ -220,6 +224,34 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
 
                 loss_vol, loss_near, loss_surface = _sdf_losses(sdf, labels, criterion)
                 loss = loss_vol + 10 * loss_near + loss_surface
+
+            # ---- SDF + Sobolev (eikonal + normal-from-closest) -----------
+            # Supervise the SDF VALUE (L1) and its GRADIENT: ||grad f||=1
+            # (eikonal) and grad f aligned with the surface normal
+            # n = sign(f)*normalize(q - closest_pt). Point cloud is read out
+            # at inference by projection q - f*grad f (Neural-Pull), no 2nd head.
+            elif mode == 'sdf_sobolev':
+                mdl = getattr(model, 'module', model)
+                # value branch: standard sdf losses on vol+near+surface
+                points_all = torch.cat([points, surface], dim=1)
+                out = model(surface, points_all, decoder_names=['sdf'])
+                x   = out['x']
+                sdf = out['outputs']['sdf'].squeeze(-1)
+                loss_vol, loss_near, loss_surface = _sdf_losses(sdf, labels, criterion)
+
+                # gradient branch: autograd d f / d q on the vol+near queries
+                q = points.detach().clone().requires_grad_(True)       # [B, N, 3]
+                f = mdl.decode('sdf', x, q).squeeze(-1)                 # [B, N]
+                grad = torch.autograd.grad(f.sum(), q, create_graph=True)[0]  # [B, N, 3]
+                eik = ((grad.norm(dim=-1) - 1.0) ** 2).mean()
+                if closest is not None:
+                    n_gt = F.normalize(q.detach() - closest, dim=-1) * torch.sign(f.detach()).unsqueeze(-1)
+                    loss_normal = (grad - n_gt).norm(dim=-1).mean()
+                else:
+                    loss_normal = torch.zeros((), device=sdf.device)
+
+                loss = (loss_vol + 10 * loss_near + loss_surface
+                        + lambda_eikonal * eik + lambda_normal * loss_normal)
 
             # ---- PC-only (displacement) ----------------------------------
             elif mode == 'pc':
@@ -282,7 +314,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                 loss = loss_vol + 10 * loss_near + loss_surface + pc_weight * loss_pc
 
             else:
-                raise ValueError(f"Unknown mode '{mode}'. Expected 'sdf', 'pc', 'patch', 'joint', or 'joint_pc'.")
+                raise ValueError(f"Unknown mode '{mode}'. Expected 'sdf', 'sdf_sobolev', 'pc', 'patch', 'joint', or 'joint_pc'.")
 
         loss_value = loss.item()
 
@@ -309,10 +341,13 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
 
         metric_logger.update(loss=loss_value)
 
-        if mode in ('sdf', 'joint', 'joint_pc'):
+        if mode in ('sdf', 'sdf_sobolev', 'joint', 'joint_pc'):
             metric_logger.update(loss_vol=loss_vol.item())
             metric_logger.update(loss_near=loss_near.item())
             metric_logger.update(loss_surface=loss_surface.item())
+
+        if mode == 'sdf_sobolev':
+            metric_logger.update(loss_eikonal=eik.item(), loss_normal=loss_normal.item())
 
         if mode in ('pc', 'joint_pc'):
             metric_logger.update(loss_pc=loss_pc.item(),
