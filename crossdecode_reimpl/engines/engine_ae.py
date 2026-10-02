@@ -238,25 +238,32 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                 # the backward reducer). The inner autograd.grad is w.r.t. the INPUT
                 # (points_g), not params, so it does not trip DDP's param hooks;
                 # the outer loss.backward() double-backprops and DDP reduces once.
-                # MATH SDPA backend: the default cuDNN/flash attention kernels have
-                # no double-backward derivative, which create_graph=True needs. MATH
-                # records plain matmul+softmax (double-differentiable). Attention is
-                # not the bottleneck here, so the slowdown is minor.
+                # MATH SDPA backend: default cuDNN/flash attention has no double-backward
+                # derivative (create_graph=True needs it); MATH records plain matmul+softmax.
+                # MEMORY: only the vol+near queries (2048) go through the create_graph path
+                # (encode+trunk+decode under MATH, retained for double-backward). The 8192
+                # surface points need only the SDF VALUE (loss_surface) -> a separate cheap
+                # forward with the efficient backend, no graph retention. ~5x less memory than
+                # decoding all 10240 under MATH+create_graph. Single-GPU only (no DDP wrap),
+                # so model is the raw module.
+                mdl = getattr(model, 'module', model)
                 with sdpa_kernel(SDPBackend.MATH):
-                    points_g = points.detach().clone().requires_grad_(True)   # [B, N, 3]
-                    points_all = torch.cat([points_g, surface], dim=1)
-                    out = model(surface, points_all, decoder_names=['sdf'])
-                    sdf = out['outputs']['sdf'].squeeze(-1)                   # [B, N_all]
-                    loss_vol, loss_near, loss_surface = _sdf_losses(sdf, labels, criterion)
-
-                    f_q = sdf[:, :n_query]                                    # SDF at vol+near queries
-                    grad = torch.autograd.grad(f_q.sum(), points_g, create_graph=True)[0]  # [B, N, 3]
+                    x = mdl.learn(mdl.encode(surface)['x'])                   # latent (grad path)
+                    points_g = points.detach().clone().requires_grad_(True)  # [B, 2048, 3] vol+near
+                    f_q = mdl.decode('sdf', x, points_g).squeeze(-1)         # [B, 2048]
+                    grad = torch.autograd.grad(f_q.sum(), points_g, create_graph=True)[0]
                     eik = ((grad.norm(dim=-1) - 1.0) ** 2).mean()
                     if closest is not None:
                         n_gt = F.normalize(points_g.detach() - closest, dim=-1) * torch.sign(f_q.detach()).unsqueeze(-1)
                         loss_normal = (grad - n_gt).norm(dim=-1).mean()
                     else:
-                        loss_normal = torch.zeros((), device=sdf.device)
+                        loss_normal = torch.zeros((), device=f_q.device)
+                    loss_vol  = criterion(f_q[:, :1024],     labels[:, :1024])
+                    loss_near = criterion(f_q[:, 1024:2048], labels[:, 1024:2048])
+
+                # surface value loss: separate forward, value-only (no double-backward)
+                f_surf = mdl.decode('sdf', x, surface).squeeze(-1)           # [B, 8192]
+                loss_surface = f_surf.abs().mean()
 
                 loss = (loss_vol + 10 * loss_near + loss_surface
                         + lambda_eikonal * eik + lambda_normal * loss_normal)

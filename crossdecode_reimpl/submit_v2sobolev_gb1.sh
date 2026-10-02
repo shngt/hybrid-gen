@@ -26,7 +26,7 @@ python main_ae.py \
     --model point_vec1024x32_dim1024_depth24_nb --mode sdf_sobolev \
     --data_path $DATA --output_dir $OUT --log_dir $OUT \
     --num_workers 16 --point_cloud_size 8192 \
-    --batch_size 16 --accum_iter 16 \
+    --batch_size 32 --accum_iter 8 \
     --epochs 1000 --blr 5e-5 --warmup_epochs 5 --clip_grad 1 \
     --lambda_eikonal 0.1 --lambda_normal 1.0 $RESUME
 echo "$(date +%T) chunk done"
