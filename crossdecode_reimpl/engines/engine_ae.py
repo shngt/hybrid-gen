@@ -7,6 +7,7 @@ from typing import Iterable
 
 import torch
 import torch.nn.functional as F
+from torch.nn.attention import sdpa_kernel, SDPBackend  # MATH backend for double-backward (sdf_sobolev)
 
 import utils.misc as misc
 import utils.lr_sched as lr_sched
@@ -237,20 +238,25 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                 # the backward reducer). The inner autograd.grad is w.r.t. the INPUT
                 # (points_g), not params, so it does not trip DDP's param hooks;
                 # the outer loss.backward() double-backprops and DDP reduces once.
-                points_g = points.detach().clone().requires_grad_(True)   # [B, N, 3]
-                points_all = torch.cat([points_g, surface], dim=1)
-                out = model(surface, points_all, decoder_names=['sdf'])
-                sdf = out['outputs']['sdf'].squeeze(-1)                   # [B, N_all]
-                loss_vol, loss_near, loss_surface = _sdf_losses(sdf, labels, criterion)
+                # MATH SDPA backend: the default cuDNN/flash attention kernels have
+                # no double-backward derivative, which create_graph=True needs. MATH
+                # records plain matmul+softmax (double-differentiable). Attention is
+                # not the bottleneck here, so the slowdown is minor.
+                with sdpa_kernel(SDPBackend.MATH):
+                    points_g = points.detach().clone().requires_grad_(True)   # [B, N, 3]
+                    points_all = torch.cat([points_g, surface], dim=1)
+                    out = model(surface, points_all, decoder_names=['sdf'])
+                    sdf = out['outputs']['sdf'].squeeze(-1)                   # [B, N_all]
+                    loss_vol, loss_near, loss_surface = _sdf_losses(sdf, labels, criterion)
 
-                f_q = sdf[:, :n_query]                                    # SDF at vol+near queries
-                grad = torch.autograd.grad(f_q.sum(), points_g, create_graph=True)[0]  # [B, N, 3]
-                eik = ((grad.norm(dim=-1) - 1.0) ** 2).mean()
-                if closest is not None:
-                    n_gt = F.normalize(points_g.detach() - closest, dim=-1) * torch.sign(f_q.detach()).unsqueeze(-1)
-                    loss_normal = (grad - n_gt).norm(dim=-1).mean()
-                else:
-                    loss_normal = torch.zeros((), device=sdf.device)
+                    f_q = sdf[:, :n_query]                                    # SDF at vol+near queries
+                    grad = torch.autograd.grad(f_q.sum(), points_g, create_graph=True)[0]  # [B, N, 3]
+                    eik = ((grad.norm(dim=-1) - 1.0) ** 2).mean()
+                    if closest is not None:
+                        n_gt = F.normalize(points_g.detach() - closest, dim=-1) * torch.sign(f_q.detach()).unsqueeze(-1)
+                        loss_normal = (grad - n_gt).norm(dim=-1).mean()
+                    else:
+                        loss_normal = torch.zeros((), device=sdf.device)
 
                 loss = (loss_vol + 10 * loss_near + loss_surface
                         + lambda_eikonal * eik + lambda_normal * loss_normal)
