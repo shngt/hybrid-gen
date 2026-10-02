@@ -231,21 +231,23 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             # n = sign(f)*normalize(q - closest_pt). Point cloud is read out
             # at inference by projection q - f*grad f (Neural-Pull), no 2nd head.
             elif mode == 'sdf_sobolev':
-                mdl = getattr(model, 'module', model)
-                # value branch: standard sdf losses on vol+near+surface
-                points_all = torch.cat([points, surface], dim=1)
+                # Single DDP forward with the vol+near queries as a grad LEAF, so
+                # grad f is taken from the SAME graph DDP registered (a second
+                # forward through model.module would bypass DDP's hooks and break
+                # the backward reducer). The inner autograd.grad is w.r.t. the INPUT
+                # (points_g), not params, so it does not trip DDP's param hooks;
+                # the outer loss.backward() double-backprops and DDP reduces once.
+                points_g = points.detach().clone().requires_grad_(True)   # [B, N, 3]
+                points_all = torch.cat([points_g, surface], dim=1)
                 out = model(surface, points_all, decoder_names=['sdf'])
-                x   = out['x']
-                sdf = out['outputs']['sdf'].squeeze(-1)
+                sdf = out['outputs']['sdf'].squeeze(-1)                   # [B, N_all]
                 loss_vol, loss_near, loss_surface = _sdf_losses(sdf, labels, criterion)
 
-                # gradient branch: autograd d f / d q on the vol+near queries
-                q = points.detach().clone().requires_grad_(True)       # [B, N, 3]
-                f = mdl.decode('sdf', x, q).squeeze(-1)                 # [B, N]
-                grad = torch.autograd.grad(f.sum(), q, create_graph=True)[0]  # [B, N, 3]
+                f_q = sdf[:, :n_query]                                    # SDF at vol+near queries
+                grad = torch.autograd.grad(f_q.sum(), points_g, create_graph=True)[0]  # [B, N, 3]
                 eik = ((grad.norm(dim=-1) - 1.0) ** 2).mean()
                 if closest is not None:
-                    n_gt = F.normalize(q.detach() - closest, dim=-1) * torch.sign(f.detach()).unsqueeze(-1)
+                    n_gt = F.normalize(points_g.detach() - closest, dim=-1) * torch.sign(f_q.detach()).unsqueeze(-1)
                     loss_normal = (grad - n_gt).norm(dim=-1).mean()
                 else:
                     loss_normal = torch.zeros((), device=sdf.device)

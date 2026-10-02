@@ -28,6 +28,7 @@ LATEST=$(ls -1v $OUT/checkpoint-*.pth 2>/dev/null | tail -1 || true)
 echo "$(date +%T) launching sobolev resume='${RESUME:-<fresh>}'"
 
 export MASTER_PORT=29501
+export PYTHONUNBUFFERED=1
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 torchrun --standalone --nproc_per_node=4 \
