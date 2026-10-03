@@ -40,6 +40,9 @@ def get_args_parser():
                         help='Weight for ||grad f||=1 eikonal term (sdf_sobolev mode)')
     parser.add_argument('--lambda_normal', default=1.0, type=float,
                         help='Weight for grad f = normal term, normal from closest_pt (sdf_sobolev mode)')
+    parser.add_argument('--sobolev_start_epoch', default=100, type=int,
+                        help='Epoch to switch on eikonal+normal (sdf_sobolev). Value-only warmup before '
+                             'this lets the SDF field form first (avoids IGR cold-start that stalls learning).')
     parser.add_argument('--mode', default='sdf', choices=['sdf', 'sdf_sobolev', 'pc', 'patch', 'joint', 'joint_pc'],
                         help='Training mode: sdf, pc (displacement), patch (capsule/AtlasNet), or joint')
     parser.add_argument('--pc_weight', default=1.0, type=float,
