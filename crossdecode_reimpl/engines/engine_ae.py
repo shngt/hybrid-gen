@@ -65,6 +65,7 @@ def evaluate(model: torch.nn.Module, criterion: torch.nn.Module,
     lambda_eikonal     = getattr(args, 'lambda_eikonal', 0.1)
     lambda_normal      = getattr(args, 'lambda_normal', 1.0)
     sobolev_start_epoch = getattr(args, 'sobolev_start_epoch', 100)
+    pc_near_only       = getattr(args, 'pc_near_only', False)
 
     model.eval()
     metric_logger = misc.MetricLogger(delimiter="  ")
@@ -106,7 +107,11 @@ def evaluate(model: torch.nn.Module, criterion: torch.nn.Module,
             S = n_query // 2
             loss_vol_pc  = F.l1_loss(pred[:, :S],     closest[:, :S])
             loss_near_pc = F.l1_loss(pred[:, S:2*S],  closest[:, S:2*S])
-            loss_pc = loss_vol_pc + pc_near_weight * loss_near_pc
+            # NVF-style: near-surface-only displacement, plain L1 (no vol term, no weight).
+            # vol points (|sdf|~0.78, uniform ball) are near the medial axis where the
+            # offset target is huge/ambiguous -- the likely trunk destabilizer. near points
+            # (|sdf|~0.006) sit in NVF's near-surface band. Sampling drives the emphasis.
+            loss_pc = loss_near_pc if pc_near_only else (loss_vol_pc + pc_near_weight * loss_near_pc)
             metric_logger.update(loss=loss_pc.item(), loss_pc=loss_pc.item(),
                                   loss_vol_pc=loss_vol_pc.item(), loss_near_pc=loss_near_pc.item())
 
@@ -159,7 +164,11 @@ def evaluate(model: torch.nn.Module, criterion: torch.nn.Module,
             S = n_query // 2
             loss_vol_pc  = F.l1_loss(pred[:, :S],    closest[:, :S])
             loss_near_pc = F.l1_loss(pred[:, S:2*S], closest[:, S:2*S])
-            loss_pc = loss_vol_pc + pc_near_weight * loss_near_pc
+            # NVF-style: near-surface-only displacement, plain L1 (no vol term, no weight).
+            # vol points (|sdf|~0.78, uniform ball) are near the medial axis where the
+            # offset target is huge/ambiguous -- the likely trunk destabilizer. near points
+            # (|sdf|~0.006) sit in NVF's near-surface band. Sampling drives the emphasis.
+            loss_pc = loss_near_pc if pc_near_only else (loss_vol_pc + pc_near_weight * loss_near_pc)
             loss = loss_vol + 10 * loss_near + loss_surface + pc_weight * loss_pc
 
             threshold = 0
@@ -188,6 +197,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     lambda_eikonal     = getattr(args, 'lambda_eikonal', 0.1)
     lambda_normal      = getattr(args, 'lambda_normal', 1.0)
     sobolev_start_epoch = getattr(args, 'sobolev_start_epoch', 100)
+    pc_near_only       = getattr(args, 'pc_near_only', False)
 
     model.train(True)
     metric_logger = misc.MetricLogger(delimiter="  ")
@@ -297,7 +307,8 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                 S = n_query // 2
                 loss_vol_pc  = F.l1_loss(predicted_points[:, :S],    closest[:, :S])
                 loss_near_pc = F.l1_loss(predicted_points[:, S:2*S], closest[:, S:2*S])
-                loss_pc = loss_vol_pc + pc_near_weight * loss_near_pc
+                # NVF-style near-only plain L1 when pc_near_only (vol pts are far/medial-axis-ambiguous)
+                loss_pc = loss_near_pc if pc_near_only else (loss_vol_pc + pc_near_weight * loss_near_pc)
                 loss    = pc_weight * loss_pc
 
             # ---- Patch (capsule/AtlasNet) ---------------------------------
@@ -340,7 +351,8 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                 S = n_query // 2
                 loss_vol_pc  = F.l1_loss(pred[:, :S],    closest[:, :S])
                 loss_near_pc = F.l1_loss(pred[:, S:2*S], closest[:, S:2*S])
-                loss_pc = loss_vol_pc + pc_near_weight * loss_near_pc
+                # NVF-style near-only plain L1 when pc_near_only (vol pts far/medial-axis-ambiguous = destabilizer)
+                loss_pc = loss_near_pc if pc_near_only else (loss_vol_pc + pc_near_weight * loss_near_pc)
                 loss = loss_vol + 10 * loss_near + loss_surface + pc_weight * loss_pc
 
             else:

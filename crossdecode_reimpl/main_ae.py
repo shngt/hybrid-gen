@@ -50,6 +50,10 @@ def get_args_parser():
     parser.add_argument('--pc_near_weight', default=5.0, type=float,
                         help='Upweight for near-surface vs vol in the pc displacement loss '
                              '(loss_pc = loss_vol_pc + pc_near_weight * loss_near_pc)')
+    parser.add_argument('--pc_near_only', action='store_true',
+                        help='NVF-style: pc/displacement loss = plain L1 on NEAR points only '
+                             '(drop vol term + near-weight). vol points are far/medial-axis-ambiguous '
+                             'and the likely trunk destabilizer; sampling drives near-surface emphasis.')
     parser.add_argument('--patch_weight', default=1.0, type=float,
                         help='Weight for the patch Chamfer loss in joint mode')
     parser.add_argument('--consistency_weight', default=1.0, type=float,
