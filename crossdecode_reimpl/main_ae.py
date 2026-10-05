@@ -54,6 +54,11 @@ def get_args_parser():
                         help='NVF-style: pc/displacement loss = plain L1 on NEAR points only '
                              '(drop vol term + near-weight). vol points are far/medial-axis-ambiguous '
                              'and the likely trunk destabilizer; sampling drives near-surface emphasis.')
+    parser.add_argument('--pc_far_cap', default=0.0, type=float,
+                        help='Middle ground: include vol displacement points but DISTANCE-CAPPED to '
+                             '|sdf|<pc_far_cap (plain L1, added to near term). Recovers some SDF positive '
+                             'transfer from moderate-distance points without the extreme-far destabilizer. '
+                             '0 = off (use pc_near_only / full-vol). Typical 0.2-0.3.')
     parser.add_argument('--patch_weight', default=1.0, type=float,
                         help='Weight for the patch Chamfer loss in joint mode')
     parser.add_argument('--consistency_weight', default=1.0, type=float,
