@@ -303,6 +303,22 @@ def point_vec1024x32_dim1024_depth24_nb_joint_pc(pc_size=8192):
         decoders={'sdf': 1, 'pc': 3},
     )
 
+# latent_dim=64 variants -- capacity-scaling test for the convergence-time competition.
+# Only the bottleneck latent_dim changes (32 -> 64); everything else identical.
+def point_vec1024x64_dim1024_depth24_nb(pc_size=8192):
+    return create_autoencoder(
+        depth=24, dim=1024, M=1024, N=pc_size, query_type='point',
+        bottleneck=NormalizedBottleneck, bottleneck_args={'dim': 1024, 'latent_dim': 64},
+        decoders={'sdf': 1},
+    )
+
+def point_vec1024x64_dim1024_depth24_nb_joint_pc(pc_size=8192):
+    return create_autoencoder(
+        depth=24, dim=1024, M=1024, N=pc_size, query_type='point',
+        bottleneck=NormalizedBottleneck, bottleneck_args={'dim': 1024, 'latent_dim': 64},
+        decoders={'sdf': 1, 'pc': 3},
+    )
+
 
 # ---- Patch (capsule/AtlasNet) models ---------------------------------------
 
