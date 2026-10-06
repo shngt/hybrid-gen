@@ -59,6 +59,11 @@ def get_args_parser():
                              '|sdf|<pc_far_cap (plain L1, added to near term). Recovers some SDF positive '
                              'transfer from moderate-distance points without the extreme-far destabilizer. '
                              '0 = off (use pc_near_only / full-vol). Typical 0.2-0.3.')
+    parser.add_argument('--pc_far_weight', default=0.0, type=float,
+                        help='NVF "some far + most near": loss_pc = loss_near_pc + pc_far_weight*loss_vol_pc '
+                             '(FULL-range vol incl extreme-far, small dose). Tests whether diluting the '
+                             'extreme-far gradient keeps the SDF positive transfer without the collapse. '
+                             '0=off. The collapsing far+near had effective far weight ~0.2; try 0.02-0.1.')
     parser.add_argument('--patch_weight', default=1.0, type=float,
                         help='Weight for the patch Chamfer loss in joint mode')
     parser.add_argument('--consistency_weight', default=1.0, type=float,
