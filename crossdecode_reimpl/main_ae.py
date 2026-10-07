@@ -183,6 +183,22 @@ def main(args):
     else:
         log_writer = None
 
+    # Always-on wandb (rank 0). Stable id from output_dir so the 12h-chunk auto-resumes
+    # continue the SAME run. wandb 0.17.9 (legacy backend; 0.28 wandb-core segfaults on
+    # Vista aarch64). Opt out with WANDB_DISABLED=true.
+    use_wandb = (global_rank == 0 and not args.eval
+                 and os.environ.get('WANDB_DISABLED', '').lower() not in ('true', '1'))
+    if use_wandb:
+        try:
+            import wandb, hashlib
+            _run_name = os.path.basename(os.path.normpath(args.output_dir))
+            _run_id = hashlib.md5(_run_name.encode()).hexdigest()[:16]
+            wandb.init(project="hybrid-gen", name=_run_name, id=_run_id, resume="allow",
+                       dir=args.output_dir, config={k: str(v) for k, v in vars(args).items()})
+        except Exception as e:
+            print(f"[wandb] init failed ({e}); continuing without wandb", flush=True)
+            use_wandb = False
+
     data_loader_train = torch.utils.data.DataLoader(
         dataset_train, sampler=sampler_train,
         batch_size=args.batch_size,
@@ -297,7 +313,11 @@ def main(args):
                 log_writer.flush()
             with open(os.path.join(args.output_dir, "log.txt"), mode="a", encoding="utf-8") as f:
                 f.write(json.dumps(log_stats) + "\n")
+            if use_wandb:
+                wandb.log({k: v for k, v in log_stats.items() if isinstance(v, (int, float))}, step=epoch)
 
+    if use_wandb:
+        wandb.finish()
     total_time = time.time() - start_time
     total_time_str = str(datetime.timedelta(seconds=int(total_time)))
     print('Training time {}'.format(total_time_str))
