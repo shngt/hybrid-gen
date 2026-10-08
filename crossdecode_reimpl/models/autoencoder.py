@@ -319,6 +319,22 @@ def point_vec1024x64_dim1024_depth24_nb_joint_pc(pc_size=8192):
         decoders={'sdf': 1, 'pc': 3},
     )
 
+# M=2048 variants -- cleaner capacity axis (number of latent tokens, not per-token
+# compression). Only M changes (1024 -> 2048); latent_dim stays 32.
+def point_vec2048x32_dim1024_depth24_nb(pc_size=8192):
+    return create_autoencoder(
+        depth=24, dim=1024, M=2048, N=pc_size, query_type='point',
+        bottleneck=NormalizedBottleneck, bottleneck_args={'dim': 1024, 'latent_dim': 32},
+        decoders={'sdf': 1},
+    )
+
+def point_vec2048x32_dim1024_depth24_nb_joint_pc(pc_size=8192):
+    return create_autoencoder(
+        depth=24, dim=1024, M=2048, N=pc_size, query_type='point',
+        bottleneck=NormalizedBottleneck, bottleneck_args={'dim': 1024, 'latent_dim': 32},
+        decoders={'sdf': 1, 'pc': 3},
+    )
+
 
 # ---- Patch (capsule/AtlasNet) models ---------------------------------------
 
