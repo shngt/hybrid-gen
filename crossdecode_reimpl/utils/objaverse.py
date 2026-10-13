@@ -32,8 +32,10 @@ class Objaverse(data.Dataset):
         surface_size=2048,
         dataset_folder='/scratch/09034/sp53252/hygen/chairs_sph_pts_npz/',
         return_sdf=True,
+        nvf=False,
         ):
-        
+
+        self.nvf = nvf
         self.surface_size = surface_size
 
         self.transform = transform
@@ -77,6 +79,41 @@ class Objaverse(data.Dataset):
         except Exception as e:
             idx = np.random.randint(self.__len__())
             return self.__getitem__(idx)
+
+        # NVF-faithful sampling: query points are surface+Gaussian at sigma {0.003,0.02,
+        # 0.08} (ratios 0.5/0.49/0.01), target = exact mesh closest point (shapenet_v2_sdf_nvf
+        # parallel dir). Bypasses the vol/near assembly; pc loss is plain L1 over all queries.
+        if getattr(self, 'nvf', False):
+            base = self.npz_folder.rstrip('/'); rel = os.path.relpath(npz_path, self.npz_folder)
+            nvf = os.path.join(base + '_nvf', rel)
+            if not os.path.exists(nvf):
+                return self.__getitem__(np.random.randint(self.__len__()))
+            with np.load(nvf) as nd:
+                q = nd['nvf_query_points']; c = nd['nvf_closest_pt']
+            n = 2 * self.sdf_size
+            qi = np.random.default_rng().choice(q.shape[0], n, replace=q.shape[0] < n)
+            points  = torch.from_numpy(q[qi]).float()
+            closest = torch.from_numpy(c[qi]).float()
+            sdf = torch.zeros(n)                       # dummy; pc plain-L1 doesn't use sdf labels
+            if self.surface_sampling:
+                si = np.random.default_rng().choice(surface.shape[0], self.surface_size, replace=False)
+                surface = surface[si]
+            surface = torch.from_numpy(surface).float()
+            if self.split == 'train':
+                perm = torch.randperm(3); neg = (torch.randint(2, size=(3,)) * 2 - 1).float()
+                roll, yaw, pitch = torch.randn(1), torch.randn(1), torch.randn(1)
+                t0, t1 = torch.zeros(1), torch.ones(1)
+                RX = torch.stack([torch.stack([t1, t0, t0]), torch.stack([t0, torch.cos(roll), -torch.sin(roll)]),
+                                  torch.stack([t0, torch.sin(roll), torch.cos(roll)])]).reshape(3, 3)
+                RY = torch.stack([torch.stack([torch.cos(pitch), t0, torch.sin(pitch)]), torch.stack([t0, t1, t0]),
+                                  torch.stack([-torch.sin(pitch), t0, torch.cos(pitch)])]).reshape(3, 3)
+                RZ = torch.stack([torch.stack([torch.cos(yaw), -torch.sin(yaw), t0]),
+                                  torch.stack([torch.sin(yaw), torch.cos(yaw), t0]), torch.stack([t0, t0, t1])]).reshape(3, 3)
+                R = RZ.mm(RY).mm(RX)
+                points  = (points[:, perm]  * neg[None]).mm(R)
+                surface = (surface[:, perm] * neg[None]).mm(R)
+                closest = (closest[:, perm] * neg[None]).mm(R)
+            return points, sdf, surface, closest, self.models[idx][1], npz_path
 
         # Closest targets for the 'pc' decoder, from a parallel dir. Prefer EXACT
         # mesh point-to-face (<folder>_p2f, xyz) over the mesh-free index target
