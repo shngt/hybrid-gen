@@ -47,7 +47,7 @@ def get_args_parser():
                         help='Use NVF-faithful query points (surface+Gaussian sigma {0.003,0.02,0.08} '
                              'ratios {0.5,0.49,0.01}, exact mesh p2f targets) from the _nvf parallel dir. '
                              'pc mode + plain L1 (set pc_near_weight 1). Replicates NVF boundary_sampling.')
-    parser.add_argument('--mode', default='sdf', choices=['sdf', 'sdf_sobolev', 'pc', 'patch', 'joint', 'joint_pc'],
+    parser.add_argument('--mode', default='sdf', choices=['sdf', 'sdf_sobolev', 'pc', 'patch', 'joint', 'joint_pc', 'joint_nvf'],
                         help='Training mode: sdf, pc (displacement), patch (capsule/AtlasNet), or joint')
     parser.add_argument('--pc_weight', default=1.0, type=float,
                         help='Weight for the PC displacement MSE loss (pc mode)')
@@ -158,8 +158,8 @@ def main(args):
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
 
-    dataset_train = Objaverse(split='train', sdf_sampling=True, sdf_size=1024, surface_sampling=True, surface_size=args.point_cloud_size, dataset_folder=args.data_path, nvf=args.nvf_sampling)
-    dataset_val   = Objaverse(split='val',   sdf_sampling=True, sdf_size=1024, surface_sampling=True, surface_size=args.point_cloud_size, dataset_folder=args.data_path, nvf=args.nvf_sampling)
+    dataset_train = Objaverse(split='train', sdf_sampling=True, sdf_size=1024, surface_sampling=True, surface_size=args.point_cloud_size, dataset_folder=args.data_path, nvf=args.nvf_sampling, nvf_joint=(args.mode=='joint_nvf'))
+    dataset_val   = Objaverse(split='val',   sdf_sampling=True, sdf_size=1024, surface_sampling=True, surface_size=args.point_cloud_size, dataset_folder=args.data_path, nvf=args.nvf_sampling, nvf_joint=(args.mode=='joint_nvf'))
 
     if True:  # args.distributed:
         num_tasks = misc.get_world_size()

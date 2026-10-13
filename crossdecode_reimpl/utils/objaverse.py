@@ -33,9 +33,11 @@ class Objaverse(data.Dataset):
         dataset_folder='/scratch/09034/sp53252/hygen/chairs_sph_pts_npz/',
         return_sdf=True,
         nvf=False,
+        nvf_joint=False,
         ):
 
         self.nvf = nvf
+        self.nvf_joint = nvf_joint
         self.surface_size = surface_size
 
         self.transform = transform
@@ -202,6 +204,23 @@ class Objaverse(data.Dataset):
             points = torch.cat([vol_points, near_points], dim=0)
             sdf = torch.cat([vol_sdf, near_sdf], dim=0)
             closest = torch.cat([vol_closest, near_closest], dim=0) if (vol_closest is not None and near_closest is not None) else None
+
+        # joint_nvf: append NVF-faithful query points (pc head trained as NVF intended)
+        # AFTER the vol/near SDF points, BEFORE aug (so both get the same transform).
+        # Layout becomes points=[vol, near, nvf]; the engine's joint_nvf branch decodes
+        # SDF on [vol,near]+surface and PC on the nvf slice.
+        self.nvf_pc_count = 0
+        if getattr(self, 'nvf_joint', False) and closest is not None:
+            base = self.npz_folder.rstrip('/'); rel = os.path.relpath(npz_path, self.npz_folder)
+            nvfp = os.path.join(base + '_nvf', rel)
+            if os.path.exists(nvfp):
+                with np.load(nvfp) as nd:
+                    nq = nd['nvf_query_points']; nc = nd['nvf_closest_pt']
+                m = 2 * self.sdf_size
+                ni = np.random.default_rng().choice(nq.shape[0], m, replace=nq.shape[0] < m)
+                points  = torch.cat([points,  torch.from_numpy(nq[ni]).float()], 0)
+                closest = torch.cat([closest, torch.from_numpy(nc[ni]).float()], 0)
+                sdf     = torch.cat([sdf, torch.zeros(points.shape[0] - sdf.shape[0])], 0)
 
         if self.transform:
             surface, points = self.transform(surface, points)

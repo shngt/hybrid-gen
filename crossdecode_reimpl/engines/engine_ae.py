@@ -190,6 +190,24 @@ def evaluate(model: torch.nn.Module, criterion: torch.nn.Module,
                                  vol_iou=calc_iou(sdf[:, :1024],     labels[:, :1024],     threshold).item(),
                                  near_iou=calc_iou(sdf[:, 1024:2048], labels[:, 1024:2048], threshold).item())
 
+        elif mode == 'joint_nvf':   # SDF on vol/near+surface (our recipe); pc on NVF queries (plain L1)
+            n_sdf = n_query // 2
+            sdf_q = points[:, :n_sdf]; nvf_q = points[:, n_sdf:]; ns = surface.shape[1]
+            out = model(surface, torch.cat([sdf_q, surface, nvf_q], dim=1), decoder_names=['sdf', 'pc'])
+            sdf = out['outputs']['sdf'].squeeze(-1)
+            loss_vol     = criterion(sdf[:, :1024],     labels[:, :1024])
+            loss_near    = criterion(sdf[:, 1024:2048], labels[:, 1024:2048])
+            loss_surface = sdf[:, n_sdf:n_sdf+ns].abs().mean()
+            pred = nvf_q + out['outputs']['pc'][:, n_sdf+ns:]
+            loss_near_pc = F.l1_loss(pred, closest[:, n_sdf:]); loss_pc = loss_near_pc
+            loss = loss_vol + 10 * loss_near + loss_surface + pc_weight * loss_pc
+            threshold = 0
+            metric_logger.update(loss=loss.item(), loss_vol=loss_vol.item(),
+                                 loss_near=loss_near.item(), loss_surface=loss_surface.item(),
+                                 loss_pc=loss_pc.item(), loss_near_pc=loss_near_pc.item(),
+                                 vol_iou=calc_iou(sdf[:, :1024],     labels[:, :1024],     threshold).item(),
+                                 near_iou=calc_iou(sdf[:, 1024:2048], labels[:, 1024:2048], threshold).item())
+
     metric_logger.synchronize_between_processes()
     print("Val stats:", metric_logger)
     return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
@@ -377,8 +395,21 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                     loss_pc = loss_vol_pc + pc_near_weight * loss_near_pc
                 loss = loss_vol + 10 * loss_near + loss_surface + pc_weight * loss_pc
 
+            # ---- Joint: SDF on vol/near (our recipe) + pc on NVF-faithful queries ----
+            elif mode == 'joint_nvf':
+                n_sdf = n_query // 2                        # vol+near count; nvf is the rest
+                sdf_q = points[:, :n_sdf]; nvf_q = points[:, n_sdf:]; ns = surface.shape[1]
+                out = model(surface, torch.cat([sdf_q, surface, nvf_q], dim=1), decoder_names=['sdf', 'pc'])
+                sdf = out['outputs']['sdf'].squeeze(-1)
+                loss_vol     = criterion(sdf[:, :1024],     labels[:, :1024])
+                loss_near    = criterion(sdf[:, 1024:2048], labels[:, 1024:2048])
+                loss_surface = sdf[:, n_sdf:n_sdf+ns].abs().mean()
+                pred = nvf_q + out['outputs']['pc'][:, n_sdf+ns:]   # pc decoded on nvf slice
+                loss_pc = F.l1_loss(pred, closest[:, n_sdf:])       # plain L1 (NVF), near-surface
+                loss = loss_vol + 10 * loss_near + loss_surface + pc_weight * loss_pc
+
             else:
-                raise ValueError(f"Unknown mode '{mode}'. Expected 'sdf', 'sdf_sobolev', 'pc', 'patch', 'joint', or 'joint_pc'.")
+                raise ValueError(f"Unknown mode '{mode}'. Expected 'sdf', 'sdf_sobolev', 'pc', 'patch', 'joint', 'joint_pc', or 'joint_nvf'.")
 
         loss_value = loss.item()
 
@@ -405,13 +436,16 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
 
         metric_logger.update(loss=loss_value)
 
-        if mode in ('sdf', 'sdf_sobolev', 'joint', 'joint_pc'):
+        if mode in ('sdf', 'sdf_sobolev', 'joint', 'joint_pc', 'joint_nvf'):
             metric_logger.update(loss_vol=loss_vol.item())
             metric_logger.update(loss_near=loss_near.item())
             metric_logger.update(loss_surface=loss_surface.item())
 
         if mode == 'sdf_sobolev':
             metric_logger.update(loss_eikonal=eik.item(), loss_normal=loss_normal.item())
+
+        if mode == 'joint_nvf':
+            metric_logger.update(loss_pc=loss_pc.item())
 
         if mode in ('pc', 'joint_pc'):
             metric_logger.update(loss_pc=loss_pc.item(),
