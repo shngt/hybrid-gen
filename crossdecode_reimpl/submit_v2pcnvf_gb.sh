@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH -J v2pcnvf_gb
 #SBATCH -p gb
-#SBATCH -A ASC26048
+#SBATCH -A ASC26034
 #SBATCH -N 1
 #SBATCH --ntasks-per-node=1
 #SBATCH -t 12:00:00

@@ -5,7 +5,7 @@ import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt
 from utils.objaverse import Objaverse
 from models import autoencoder as A
 from recon_gt_reimpl import build_grid, extract_mesh_skimage, sample_mesh, chamfer_l2sq
-DEV="cuda"; EP=250; NQ=120000; NV=15000
+DEV="cuda"; EP=540; NQ=120000; NV=15000
 
 def load(name,pth):
     m=A.__dict__[name](pc_size=8192).to(DEV).eval()
@@ -25,11 +25,28 @@ def pc_project(m,x,q,chunk=60000):
         for i in range(0,qq.shape[1],chunk): o.append(m.decode('pc',x,qq[:,i:i+chunk]))
         return torch.cat(o,1)
     p=q+disp(q); p=p+disp(p); return p[0].cpu().numpy()
+@torch.no_grad()
+def pc_project_seeded(m,x,res=128,shell=0.07,chunk=60000):
+    # SDF-seeded: SDF head localizes a near-surface shell (|sdf|<shell), pc head refines.
+    # Needed for near-only-trained pc heads whose field is undefined far from the surface.
+    g=build_grid(res).to(DEV)
+    sdf=[]
+    for i in range(0,g.shape[0],chunk):
+        sdf.append(m.decode('sdf',x,g[i:i+chunk].unsqueeze(0)).squeeze(-1).squeeze(0))
+    sdf=torch.cat(sdf)
+    seed=g[sdf.abs()<shell]
+    if seed.shape[0]==0: return np.zeros((1,3),dtype=np.float32)
+    seed=seed.unsqueeze(0)
+    def disp(qq):
+        o=[]
+        for i in range(0,qq.shape[1],chunk): o.append(m.decode('pc',x,qq[:,i:i+chunk]))
+        return torch.cat(o,1)
+    p=seed+disp(seed); p=p+disp(p); return p[0].cpu().numpy()
 
 B="/scratch/09030/shngt/3d_joint_rep/hybrid-gen/crossdecode_reimpl/output"
 m_sdf =load('point_vec1024x32_dim1024_depth24_nb',      f"{B}/shp_v2_sdf1/checkpoint-{EP}.pth")
 m_pc  =load('point_vec1024x32_dim1024_depth24_nb_pc',   f"{B}/pc_v2_2/checkpoint-{EP}.pth")
-m_jnt =load('point_vec1024x32_dim1024_depth24_nb_joint_pc',f"{B}/joint_pc_v2_2/checkpoint-{EP}.pth")
+m_jnt =load('point_vec1024x32_dim1024_depth24_nb_joint_pc',f"{B}/joint_pc_nvf_v1/checkpoint-{EP}.pth")
 
 ds=Objaverse(split='val',sdf_sampling=False,surface_sampling=False,dataset_folder='/scratch/09030/shngt/rotsync/shapenet_v2_sdf',return_sdf=False)
 rng=np.random.default_rng(0)
@@ -53,7 +70,7 @@ for f in files:
          ('SDF-only (mesh)','mesh',meshdata(sdf_mesh(m_sdf,xs)),'#3b7dd8'),
          ('joint SDF (mesh)','mesh',meshdata(sdf_mesh(m_jnt,xj)),'#2f8f5b'),
          ('pc-only (project)','cloud',clip(pc_project(m_pc,xp,qc)),'tab:purple'),
-         ('joint pc (project)','cloud',clip(pc_project(m_jnt,xj,qc)),'#2f8f5b')]
+         ('joint pc (SDF-seeded)','cloud',clip(pc_project_seeded(m_jnt,xj)),'#2f8f5b')]
     rows.append((os.path.basename(f)[:10],row))
     if len(rows)>=6: break
 
@@ -77,5 +94,5 @@ for i,(nm,row) in enumerate(rows):
         if i==0: ax.set_title(t,fontsize=11)
         if j==0: ax.text2D(-0.04,0.5,nm,transform=ax.transAxes,fontsize=8,rotation=90,va='center')
 plt.subplots_adjust(left=0.02,right=0.995,top=0.97,bottom=0.01,wspace=0.0,hspace=0.04)
-plt.savefig(f"{B}/visual_decode_5e5_ep{EP}.png",dpi=135)
-print("saved",f"{B}/visual_decode_5e5_ep{EP}.png",flush=True)
+plt.savefig(f"{B}/visual_decode_nvf_seeded_ep{EP}.png",dpi=135)
+print("saved",f"{B}/visual_decode_nvf_seeded_ep{EP}.png",flush=True)
