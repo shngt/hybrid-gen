@@ -210,12 +210,16 @@ class Objaverse(data.Dataset):
         # Layout becomes points=[vol, near, nvf]; the engine's joint_nvf branch decodes
         # SDF on [vol,near]+surface and PC on the nvf slice.
         self.nvf_pc_count = 0
-        if getattr(self, 'nvf_joint', False) and closest is not None:
+        # The vol/near slice of `closest` (from _p2f) is never read by joint_nvf (the pc loss
+        # uses only closest[:, n_sdf:]), so _p2f is not required: zero-fill that slice if absent.
+        if getattr(self, 'nvf_joint', False):
             base = self.npz_folder.rstrip('/'); rel = os.path.relpath(npz_path, self.npz_folder)
             nvfp = os.path.join(base + '_nvf', rel)
             if os.path.exists(nvfp):
                 with np.load(nvfp) as nd:
                     nq = nd['nvf_query_points']; nc = nd['nvf_closest_pt']
+                if closest is None:
+                    closest = torch.zeros_like(points)
                 m = 2 * self.sdf_size
                 ni = np.random.default_rng().choice(nq.shape[0], m, replace=nq.shape[0] < m)
                 points  = torch.cat([points,  torch.from_numpy(nq[ni]).float()], 0)

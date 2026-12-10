@@ -61,6 +61,12 @@ python data_prep/verify_shapenetcore.py ...  # sanity
 ```
 One-time GPU job (mesh2sdf) + CPU (p2f/nvf). This is exactly how the data was built originally.
 
+**Which sets are actually needed (2026-12-10):** `_sdf` (all runs) and `_nvf` (`joint_nvf`, decoy-aux).
+`_p2f` is **not needed for training** the planned runs: `joint_nvf` only uses the NVF slice of `closest`, and
+the loader now zero-fills the unused vol/near slice when `_p2f` is absent (`utils/objaverse.py`). `_p2f` is
+still read directly by `grad_field_probe.py` / `gain_decomp.py` (val shapes only) and by the older
+`pc`/`joint`/`joint_pc`/`sdf_sobolev` modes — generate it only for those.
+
 ### ⚠️ Split caveat (do this or results won't be comparable)
 The loader builds the 90/10 split by `Random(1234)` over the *sorted glob of generated files* — identical to
 Vista only if regeneration yields the exact same 52,472 ids. After generation, **assert the id set matches
