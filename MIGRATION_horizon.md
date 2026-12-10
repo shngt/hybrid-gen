@@ -40,8 +40,9 @@ echo $SCRATCH $WORK ; sinfo -s
 sacctmgr show assoc user=$USER format=account,partition,qos -p
 scontrol show partition | grep -E "PartitionName|MaxTime|MaxNodes"
 ```
-Pin: GPU arch (Vista=sm_90; Horizon expected Blackwell sm_100 — verify), partition names + time/QOS caps,
-allocation id.
+Pin: GPU arch, partition names + time/QOS caps, allocation id.
+**Verified 2026-12-10:** Horizon = 4× **NVIDIA GB200 per node, sm_100** (`TORCH_CUDA_ARCH_LIST=10.0`), aarch64,
+glibc 2.39, system gcc 14.3, CUDA toolkit 13.3 (`nvcc` on PATH via the NVHPC 26.9 module), shell bash.
 
 ## Step 1 — Code
 `git clone git@github.com:shngt/hybrid-gen.git` (set an SSH deploy key first). Everything needed — training
@@ -75,24 +76,68 @@ scp .../output/shp_v2_sdf1/checkpoint-999.pth   horizon:$SCRATCH/.../output/shp_
 ```
 Seed runs (`*_s1/_s2`) never ran (ep 0) — relaunch fresh.
 
-## Step 4 — Rebuild the environment (arch-specific)
+## Step 4 — Environment (done on Horizon: uv project at the repo root)
+The env is a **uv project**, not conda: `pyproject.toml` + `uv.lock`, Python 3.12, `torch 2.15.0+cu134`,
+venv in `.venv/`. Everything — including the three source builds — is declared there, so on a fresh checkout:
 ```bash
-conda create -n hybridgen python=3.11 -y && conda activate hybridgen
-pip install torch --index-url https://download.pytorch.org/whl/<cuXYZ>    # match Horizon CUDA (Step 0)
-FORCE_CUDA=1 TORCH_CUDA_ARCH_LIST="<sm, e.g. 10.0>" \
-  pip install torch_cluster --no-build-isolation --no-deps               # plain install -> CPU-only -> fps error
-pip install "git+https://github.com/facebookresearch/pytorch3d.git"
-pip install mesh2sdf point_cloud_utils trimesh scikit-image scipy libigl tqdm huggingface_hub
-pip install wandb==0.17.9       # PIN — newer wandb-core segfaulted on Vista aarch64; re-check on Horizon
-# flash-attn OPTIONAL — models/utils.py fall back to SDPA, equivalent here
+uv sync --locked          # ~15–25 min the first time (compiles 3 packages); cached afterwards
+uv run python <script>    # or: source .venv/bin/activate
 ```
-`mesh2sdf` + `libigl` + `point_cloud_utils` are needed for BOTH training and data regeneration. Build gotchas
-are in `CLAUDE.md` (flash-attn GLIBC, torch_cluster FORCE_CUDA, double-backward needs MATH SDPA + single-GPU).
+Do **not** `pip install` into `.venv`: `uv sync` removes anything not in `pyproject.toml`. Add packages with
+`uv add <pkg>`.
+
+| package | how | why |
+|---|---|---|
+| torch / torchvision | `pytorch-cu134` index, marked `explicit = true` | otherwise that index shadows PyPI for *every* package, incl. build deps (it only has x86 `cmake`) |
+| point-cloud-utils | **source build**, git | no linux-aarch64 wheel on PyPI |
+| mesh2sdf-cuda (imports as `mesh2sdf`) | **source build**, vendored in `third_party/mesh2sdf_cuda/` | the GPU `mesh2sdf_gpu` that `data_prep/preprocess_shapenetcore.py` calls (1zb/sdf_gen) — see below |
+| torch-cluster | **source build**, `FORCE_CUDA=1` | no aarch64 wheel; a CPU-only build breaks `fps` |
+| libigl, scikit-image, scipy, tqdm, wandb, trimesh, huggingface-hub | aarch64 wheels | — |
+
+Horizon-specific build settings, all in `pyproject.toml` so nothing has to be exported by hand:
+- **`CC`/`CXX` = `/usr/bin/gcc`/`g++`** (`[tool.uv.extra-build-variables]`). The NVHPC module exports
+  `CC=nvc CXX=nvc++`; embree (inside point-cloud-utils) dies with "Unsupported compiler: NVHPC".
+  point-cloud-utils builds in-tree in uv's git cache, so a failed build leaves a stale `CMakeCache.txt` with the
+  old compiler — delete `~/.cache/uv/git-v2/checkouts/<hash>/<rev>/build/` before retrying.
+- **CUDA extensions build against the env's torch** (`[tool.uv.extra-build-dependencies]`, `match-runtime`),
+  with `TORCH_CUDA_ARCH_LIST=10.0`. That needs static metadata: torch-cluster gets it from
+  `[[tool.uv.dependency-metadata]]`, mesh2sdf-cuda from its own `pyproject.toml`.
+- **torch ≥ 2.15 headers require C++20.** Extensions that hardcode `-std=c++17` fail with
+  `#error C++20 or later compatible compiler is required to use ATen`.
+- **`nvidia-cusparselt-cu13` is overridden to `0.8.1.post1`** (`[tool.uv] override-dependencies`). torch pins
+  `==0.8.1`, whose aarch64 wheel mis-tags itself `sbsa` → uv reinstalls it on every sync. post1 is
+  byte-identical except the tag.
+- nvcc 13.3 vs torch's CUDA 13.4 → a harmless minor-version warning.
+
+**mesh2sdf — the guide used to say `pip install mesh2sdf`; that is the wrong package.** PyPI `mesh2sdf`
+(wang-ps) is a CPU grid SDF with only `mesh2sdf.compute`; nothing in the repo calls it. The data pipeline needs
+**1zb/sdf_gen's CUDA extension** (`mesh2sdf.mesh2sdf_gpu`, adapted from DualSDF), vendored at commit `6890bcc`
+(MIT) with three fixes: arch from `TORCH_CUDA_ARCH_LIST` (upstream hardcoded sm_70/80/90), no forced `-std`
+(upstream forced c++11), `.data<T>()` → `.data_ptr<T>()`. Validated on the GB200 against libigl's exact
+point-mesh distance: max |Δ| 1.4e-7 over 200k points; signs from ray stabbing agree except rare misses
+(1 / 200k on a torus).
+
+**Not installed:**
+- **pytorch3d — deliberately left out.** Upstream (0.7.9, Dec 2026) hardcodes `-std=c++17`, so it cannot
+  build against torch 2.15 without patching — and nothing needs it. Its only use is
+  `vecset/models/autoencoder.py:chamfer_distance`, whose only caller is that file's `__main__` self-test
+  (falls back to `torch.cdist`). Training uses `engines/engine_ae.py:chamfer_loss`, eval uses
+  `utils/geometry.py:chamfer_l2sq`, and `crossdecode_reimpl/` has its own numpy chamfer.
+- **flash-attn** — optional; `models/utils.py` falls back to SDPA, equivalent here.
+- **wandb pin dropped:** `wandb==0.17.9` was pinned for a wandb-core segfault on Vista aarch64; 0.31.3
+  runs an offline init/log/finish cleanly on Horizon.
+
+Other gotchas (double-backward needs MATH SDPA + single GPU) are in `CLAUDE.md`.
+
+⚠️ **`pcu.signed_distance_to_mesh` magnitudes are slightly off (≤ ~0.5%)** — not a build issue: libigl's
+fast-winding-number path returns `(1 − 2|w|)·d` with an approximate winding number `w`, instead of `sign·d`.
+Same on x86. It affects the watertight pipeline (`preprocess_shapenet_spher.py`), not the 1zb pipeline.
 
 ## Step 5 — Adapt SLURM scripts
 Every `submit_v2*.sh` / `train_ls6.slurm` hardcodes Vista specifics:
 - `-p gb` -> Horizon partition; `-A ASC26034` -> Horizon allocation; `-t`/nodes -> Horizon caps.
-- `source …/miniconda3/…/conda.sh && conda activate vedit` -> Horizon miniforge + `hybridgen`.
+- `source …/miniconda3/…/conda.sh && conda activate vedit` -> `source <repo>/.venv/bin/activate` (or prefix
+  commands with `uv run`; with `--locked`/`--frozen` in batch jobs so a job never re-resolves or rebuilds).
 - `--data_path $SCRATCH/rotsync/shapenet_v2_sdf`.
 - In `resubmit_seeds.sh` / `submit_v2seed_gb.sh`: set `LIMIT`/partition to Horizon's QOS limits.
 - **Keep the explicit-value sbatch form** (`--export=ALL,SEED=1,MODE=sdf`): the shell is **zsh**, which does

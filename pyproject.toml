@@ -1,0 +1,62 @@
+[project]
+name = "hybrid-gen"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "huggingface-hub>=2.6.0",
+    "libigl>=2.6.3",
+    "mesh2sdf-cuda",
+    "point-cloud-utils",
+    "scikit-image>=0.26.0",
+    "scipy>=1.18.1",
+    "torch>=2.15.0",
+    "torch-cluster>=1.6.3",
+    "torchvision>=0.29.2",
+    "tqdm>=4.66.5",
+    "trimesh>=5.2.3",
+    "wandb>=0.31.3",
+]
+
+[project.scripts]
+hybrid-gen = "hybrid_gen:main"
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv]
+# torch pins cusparselt ==0.8.1, whose aarch64 wheel mis-tags itself `manylinux2014_sbsa`
+# in its WHEEL metadata, so uv reinstalls it on every sync/run. 0.8.1.post1 fixes only the
+# tag (libcusparseLt.so.0 is byte-identical). Drop this once torch requires a fixed version.
+override-dependencies = ["nvidia-cusparselt-cu13==0.8.1.post1; sys_platform == 'linux'"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu134" }
+torchvision = { index = "pytorch-cu134" }
+point-cloud-utils = { git = "https://github.com/fwilliams/point-cloud-utils.git" }
+mesh2sdf-cuda = { path = "third_party/mesh2sdf_cuda" }
+
+# CUDA extensions import torch in setup.py: build them against the exact torch in the env.
+[tool.uv.extra-build-dependencies]
+mesh2sdf-cuda = [{ requirement = "torch", match-runtime = true }]
+torch-cluster = [{ requirement = "torch", match-runtime = true }]
+
+# Horizon: the NVHPC module exports CC/CXX=nvc/nvc++, which embree (in point-cloud-utils) and
+# torch extensions reject -> force system gcc. GB200 = sm_100 ("10.0").
+[tool.uv.extra-build-variables]
+point-cloud-utils = { CC = "/usr/bin/gcc", CXX = "/usr/bin/g++" }
+mesh2sdf-cuda = { CC = "/usr/bin/gcc", CXX = "/usr/bin/g++", TORCH_CUDA_ARCH_LIST = "10.0" }
+torch-cluster = { CC = "/usr/bin/gcc", CXX = "/usr/bin/g++", TORCH_CUDA_ARCH_LIST = "10.0", FORCE_CUDA = "1" }
+
+# match-runtime needs static metadata; torch-cluster only declares it in setup.py.
+[[tool.uv.dependency-metadata]]
+name = "torch-cluster"
+version = "1.6.3"
+requires-dist = []
+
+[[tool.uv.index]]
+name = "pytorch-cu134"
+url = "https://download.pytorch.org/whl/cu134"
+explicit = true

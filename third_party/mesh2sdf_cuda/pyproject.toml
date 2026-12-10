@@ -1,0 +1,14 @@
+[project]
+# Static metadata so uv can build it against the env's torch (match-runtime).
+name = "mesh2sdf-cuda"
+version = "0.1.0+1zb.6890bcc"
+dependencies = []
+
+[build-system]
+# torch is injected at build time by the root pyproject's
+# [tool.uv.extra-build-dependencies] (match-runtime), so it is not listed here.
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = []
