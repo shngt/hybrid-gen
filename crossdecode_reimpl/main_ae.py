@@ -104,6 +104,9 @@ def get_args_parser():
     parser.add_argument('--adamw_lr', type=float, default=5e-5, help='AdamW lr (non-matrix params, muon mode)')
     parser.add_argument('--muon_momentum', type=float, default=0.95, help='Muon momentum')
     parser.add_argument('--ns_steps', type=int, default=5, help='Newton-Schulz iterations for Muon')
+    parser.add_argument('--muon_adjust_lr', default='match_rms_adamw', choices=['match_rms_adamw', 'none'],
+                        help="match_rms_adamw: rescale update so muon_lr is Adam-scale (use with ~1e-4 LRs). "
+                             "none: classic Keller-Jordan (needs muon_lr ~0.02).")
 
     parser.add_argument('--warmup_epochs', type=int, default=40, metavar='N',
                         help='epochs to warmup LR')
@@ -282,7 +285,7 @@ def main(args):
         optimizer = Muon([
             dict(params=muon_p, use_muon=True, lr=args.muon_lr, lr_scale=1.0,
                  momentum=args.muon_momentum, weight_decay=args.weight_decay,
-                 ns_steps=args.ns_steps, nesterov=True),
+                 ns_steps=args.ns_steps, nesterov=True, adjust_lr=args.muon_adjust_lr),
             dict(params=adamw_p, use_muon=False, lr=args.adamw_lr,
                  lr_scale=args.adamw_lr / args.muon_lr,
                  betas=(0.9, 0.95), eps=1e-8, weight_decay=args.weight_decay),

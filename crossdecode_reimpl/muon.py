@@ -77,7 +77,12 @@ class Muon(torch.optim.Optimizer):
                     u = zeropower_via_newtonschulz5(g.reshape(g.size(0), -1), steps=ns).reshape(p.shape)
                     if wd != 0:
                         p.mul_(1 - lr * wd)                     # decoupled weight decay
-                    scale = max(1.0, p.size(0) / p.size(1)) ** 0.5
+                    if group.get("adjust_lr", "match_rms_adamw") == "match_rms_adamw":
+                        # RMS-match the update to AdamW so muon_lr lives on the SAME scale as adamw_lr
+                        # (Moonshot "Muon is Scalable"); ~0.2*sqrt(max fan) makes per-elem RMS ~ Adam's.
+                        scale = 0.2 * max(p.size(0), p.size(1)) ** 0.5
+                    else:
+                        scale = max(1.0, p.size(0) / p.size(1)) ** 0.5   # classic Keller-Jordan (muon_lr ~0.02)
                     p.add_(u.type_as(p), alpha=-lr * scale)
             else:
                 lr, (b1, b2), eps, wd = group["lr"], group["betas"], group["eps"], group["weight_decay"]
