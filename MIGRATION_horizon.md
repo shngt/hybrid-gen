@@ -22,7 +22,8 @@ re-running the grad-cosine probe).
 
 ## The data-regeneration pipeline (all in-repo now)
 - `data_prep/download_shapenetcore.py` — pulls the 55 synset zips from HF (`ShapeNet/ShapeNetCore`). Needs an
-  HF token (`huggingface-cli login`, or `export HF_TOKEN=…`).
+  HF token (`huggingface-cli login`, or `export HF_TOKEN=…`). **Pass `--all`** for all 55 — the default
+  (no flag) downloads only 2 synsets (`02876657,02691156`); `--synsets a,b` picks a subset.
 - `data_prep/preprocess_shapenetcore.py` — 1zb/sdf_gen CUDA recipe (sphere-normalize, **no watertighting**,
   `mesh2sdf.mesh2sdf_gpu`). `--zip_dir <zips> --out <shapenet_v2_sdf> --shard k/n --workers W`. Shard across GPUs.
 - `crossdecode_reimpl/gen_p2f.py` → `shapenet_v2_sdf_p2f` (exact point-to-face closest points, igl).
@@ -49,7 +50,7 @@ code, probes, decode variants, and the full `data_prep/` regeneration pipeline �
 ## Step 2 — Get + regenerate the data (replaces Globus)
 ```bash
 huggingface-cli login                                     # or export HF_TOKEN=...
-python data_prep/download_shapenetcore.py --out $SCRATCH/shapenetcore          # 23 G, 55 zips
+python data_prep/download_shapenetcore.py --all --out $SCRATCH/shapenetcore     # --all = ALL 55 zips (23 G on disk); WITHOUT --all it grabs only 2 default synsets
 # regenerate (shard across GPUs/nodes via --shard k/n):
 python data_prep/preprocess_shapenetcore.py --zip_dir $SCRATCH/shapenetcore \
        --out $SCRATCH/rotsync/shapenet_v2_sdf --shard 0/N --workers 12         # 465 G
