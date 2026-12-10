@@ -61,6 +61,12 @@ python data_prep/verify_shapenetcore.py ...  # sanity
 ```
 One-time GPU job (mesh2sdf) + CPU (p2f/nvf). This is exactly how the data was built originally.
 
+**Status (2026-12-10, done on Horizon):** `_sdf` — 52,472 / 0 errors / 465 G in 61 min on one 4-GPU node
+(`data_prep/preprocess_horizon.slurm`); `data_prep/check_split.py` PASS (train/val ids identical to Vista).
+`_nvf` — 52,472 / 0 fail / 118 G in ~5 min (`NPROC=140`), all files readable and finite. `_p2f` not generated.
+NVF noise is seeded with `hash(mid)` (randomized per process) + trimesh's global RNG, so NVF points differ
+sample-wise from Vista's (same distribution) — as they did between any two Vista runs.
+
 **Which sets are actually needed (2026-12-10):** `_sdf` (all runs) and `_nvf` (`joint_nvf`, decoy-aux).
 `_p2f` is **not needed for training** the planned runs: `joint_nvf` only uses the NVF slice of `closest`, and
 the loader now zero-fills the unused vol/near slice when `_p2f` is absent (`utils/objaverse.py`). `_p2f` is
