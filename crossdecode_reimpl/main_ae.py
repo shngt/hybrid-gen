@@ -22,6 +22,7 @@ from utils.misc import NativeScalerWithGradNormCount as NativeScaler
 
 from models import autoencoder
 from engines.engine_ae import train_one_epoch, evaluate
+from muon import Muon, split_muon_params
 
 def get_args_parser():
     parser = argparse.ArgumentParser('VecSetAutoEncoder', add_help=False)
@@ -93,6 +94,16 @@ def get_args_parser():
 
     parser.add_argument('--min_lr', type=float, default=1e-7, metavar='LR',
                         help='lower lr bound for cyclic schedulers that hit 0')
+
+    # Optimizer selection. Default 'adamw' = unchanged baseline (blr-scaled single AdamW).
+    # 'muon' = Muon on 2D hidden matrices + AdamW on embeddings/norms/biases/scalars, with
+    # FIXED per-group LRs (--muon_lr / --adamw_lr), still warmup+cosine-scheduled together.
+    parser.add_argument('--optimizer', default='adamw', choices=['adamw', 'muon'],
+                        help='adamw (default, baseline) or muon (+AdamW for non-matrix params)')
+    parser.add_argument('--muon_lr', type=float, default=1.5e-4, help='Muon lr (matrix params)')
+    parser.add_argument('--adamw_lr', type=float, default=5e-5, help='AdamW lr (non-matrix params, muon mode)')
+    parser.add_argument('--muon_momentum', type=float, default=0.95, help='Muon momentum')
+    parser.add_argument('--ns_steps', type=int, default=5, help='Newton-Schulz iterations for Muon')
 
     parser.add_argument('--warmup_epochs', type=int, default=40, metavar='N',
                         help='epochs to warmup LR')
@@ -263,7 +274,23 @@ def main(args):
     #     no_weight_decay_list=model_without_ddp.no_weight_decay(),
     #     layer_decay=args.layer_decay
     # )
-    optimizer = torch.optim.AdamW(model_without_ddp.parameters(), lr=args.lr)
+    if args.optimizer == 'muon':
+        # scheduler base = muon_lr; AdamW group rides at adamw_lr via lr_scale (ratio preserved
+        # through warmup+cosine). lr_sched.adjust_learning_rate sets group['lr']=sched*lr_scale.
+        args.lr = args.muon_lr
+        muon_p, adamw_p = split_muon_params(model_without_ddp)
+        optimizer = Muon([
+            dict(params=muon_p, use_muon=True, lr=args.muon_lr, lr_scale=1.0,
+                 momentum=args.muon_momentum, weight_decay=args.weight_decay,
+                 ns_steps=args.ns_steps, nesterov=True),
+            dict(params=adamw_p, use_muon=False, lr=args.adamw_lr,
+                 lr_scale=args.adamw_lr / args.muon_lr,
+                 betas=(0.9, 0.95), eps=1e-8, weight_decay=args.weight_decay),
+        ])
+        print(f"Muon: {len(muon_p)} matrices @ lr {args.muon_lr:.2e} | "
+              f"AdamW: {len(adamw_p)} others @ lr {args.adamw_lr:.2e}")
+    else:
+        optimizer = torch.optim.AdamW(model_without_ddp.parameters(), lr=args.lr)
     loss_scaler = NativeScaler()
 
     criterion = torch.nn.L1Loss()
