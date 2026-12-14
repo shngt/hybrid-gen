@@ -55,7 +55,7 @@ class FeedForward(nn.Module):
         return self.net(x)
 
 class Attention(nn.Module):
-    def __init__(self, query_dim, context_dim = None, heads = 8, dim_head = 64):
+    def __init__(self, query_dim, context_dim = None, heads = 8, dim_head = 64, qk_norm = False):
         super().__init__()
         inner_dim = dim_head * heads
         context_dim = default(context_dim, query_dim)
@@ -65,6 +65,13 @@ class Attention(nn.Module):
         self.to_q = nn.Linear(query_dim, inner_dim, bias = False)
         self.to_kv = nn.Linear(context_dim, inner_dim * 2, bias = False)
         self.to_out = nn.Linear(inner_dim, query_dim)
+
+        # QK-LayerNorm (per-head): normalizes q,k before attention to prevent the
+        # transformer-trunk weight-norm runaway that destabilizes long training.
+        self.qk_norm = qk_norm
+        if qk_norm:
+            self.q_norm = nn.LayerNorm(dim_head)
+            self.k_norm = nn.LayerNorm(dim_head)
 
     def forward(self, x, context = None, mask = None, window_size=-1):
         h = self.heads
@@ -78,6 +85,10 @@ class Attention(nn.Module):
         k, v = kv.unbind(dim=2)
         k = rearrange(k, 'b n h d -> b h n d')
         v = rearrange(v, 'b n h d -> b h n d')
+
+        if self.qk_norm:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
 
         if _ATTN_BACKEND == 'flash_attn':
             from flash_attn import flash_attn_func

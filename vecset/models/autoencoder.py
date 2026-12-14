@@ -74,6 +74,7 @@ class PointCloudPatchDecoder(nn.Module):
         mlp_hidden_dims: list = None,
         output_activation: str = 'tanh',
         predict_centers: bool = False,
+        qk_norm: bool = False,
     ):
         super().__init__()
         if mlp_hidden_dims is None:
@@ -95,7 +96,7 @@ class PointCloudPatchDecoder(nn.Module):
         self.self_attn_layers = nn.ModuleList()
         for _ in range(num_self_attn_layers):
             self.self_attn_layers.append(nn.ModuleList([
-                PreNorm(latent_dim, Attention(latent_dim, heads=num_heads, dim_head=dim_head)),
+                PreNorm(latent_dim, Attention(latent_dim, heads=num_heads, dim_head=dim_head, qk_norm=qk_norm)),
                 PreNorm(latent_dim, FeedForward(latent_dim)),
             ]))
 
@@ -237,6 +238,7 @@ class VecSetAutoEncoder(nn.Module):
         occ_voxel_resolution=64,
         occ_scatter_resolution=16,
         occ_feature_dim=64,
+        qk_norm=False,
     ):
         super().__init__()
 
@@ -257,7 +259,7 @@ class VecSetAutoEncoder(nn.Module):
             raise NotImplementedError(f'Query type {query_type} not implemented')
 
         self.cross_attend_blocks = nn.ModuleList([
-            PreNorm(dim, Attention(dim, dim, heads = dim // dim_head, dim_head = dim_head)),
+            PreNorm(dim, Attention(dim, dim, heads = dim // dim_head, dim_head = dim_head, qk_norm = qk_norm)),
             PreNorm(dim, FeedForward(dim))
         ])
 
@@ -267,11 +269,11 @@ class VecSetAutoEncoder(nn.Module):
 
         for i in range(depth):
             self.layers.append(nn.ModuleList([
-                PreNorm(dim, Attention(dim, heads = dim // dim_head, dim_head = dim_head)),
+                PreNorm(dim, Attention(dim, heads = dim // dim_head, dim_head = dim_head, qk_norm = qk_norm)),
                 PreNorm(dim, FeedForward(dim))
             ]))
 
-        self.decoder_cross_attn = PreNorm(queries_dim, Attention(queries_dim, dim, heads = dim // dim_head, dim_head = dim_head))
+        self.decoder_cross_attn = PreNorm(queries_dim, Attention(queries_dim, dim, heads = dim // dim_head, dim_head = dim_head, qk_norm = qk_norm))
 
         self.to_outputs = nn.Sequential(
             nn.LayerNorm(queries_dim),
@@ -297,6 +299,7 @@ class VecSetAutoEncoder(nn.Module):
                 points_per_patch=points_per_patch,
                 num_self_attn_layers=pc_decoder_layers,
                 num_heads=dim // dim_head,
+                qk_norm=qk_norm,
             )
         else:
             self.pc_decoder = PointCloudDecoder(dim=dim, num_points=num_pc_points)
@@ -421,7 +424,8 @@ def create_autoencoder(depth=24, dim=512, M=512, N=2048, query_type='point',
                        occ_decoder_type='none',
                        occ_voxel_resolution=64,
                        occ_scatter_resolution=16,
-                       occ_feature_dim=64):
+                       occ_feature_dim=64,
+                       qk_norm=False):
     model = VecSetAutoEncoder(
         depth=depth, dim=dim, output_dim=1, num_inputs=N,
         num_latents=M, query_type=query_type,
@@ -435,6 +439,7 @@ def create_autoencoder(depth=24, dim=512, M=512, N=2048, query_type='point',
         occ_voxel_resolution=occ_voxel_resolution,
         occ_scatter_resolution=occ_scatter_resolution,
         occ_feature_dim=occ_feature_dim,
+        qk_norm=qk_norm,
     )
     return model
 
@@ -476,6 +481,7 @@ def point_vec1024x32_dim1024_depth24_nb(pc_size=8192, num_pc_points=8192, use_ch
         bottleneck_args={'dim': 1024, 'latent_dim': 32},
         num_pc_points=num_pc_points,
         use_checkpoint=use_checkpoint,
+        qk_norm=kwargs.get('qk_norm', False),
     )
 
 def learnable_vec1024_dim1024_depth24(pc_size=8192, num_pc_points=8192, use_checkpoint=False, **kwargs):
@@ -605,6 +611,7 @@ def point_vec1024x32_dim1024_depth24_nb_patch_pc(pc_size=8192, num_pc_points=819
         occ_voxel_resolution=voxel_resolution,
         occ_scatter_resolution=occ_scatter_resolution,
         occ_feature_dim=occ_feature_dim,
+        qk_norm=kwargs.get('qk_norm', False),
     )
 
 

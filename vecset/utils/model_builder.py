@@ -27,6 +27,7 @@ def build_model(cfg, device='cpu'):
         occ_decoder_type=getattr(cfg.decoder, 'occ_decoder_type', 'none'),
         occ_private_dim=getattr(cfg.decoder, 'occ_private_dim', 0),
         use_dec_projections=getattr(cfg.model, 'use_dec_projections', False),
+        qk_norm=getattr(cfg.model, 'qk_norm', False),
     )
     # ConvONet tri-plane head (PointNet arch only for now).
     if 'pointnet' in cfg.model.arch or 'deepsdf' in cfg.model.arch:

@@ -1,76 +1,84 @@
 # VecSetX — Joint SDF + Point Cloud Latent Study
 
 ## Goal
-Joint SDF + PC decoder training on a shared latent for ShapeNet chairs.
-Ablations: decoder combos (SDF/PC/both/+occ), input (xyz vs surfel), consistency loss, architectures (PointNet/DeepSDF, VecSet transformer).
+Does a shared latent build a *genuine hybrid* (SDF + PC) representation, or just co-locate two codes?
+Ablations across decoder combos (SDF/PC/both/+occ), input (xyz vs surfel), consistency losses, and
+architecture (PointNet/DeepSDF vs VecSet transformer). **Headline: fusion-vs-competition is set by
+decoder capacity** — see Findings.
 
 ## Environment
 ```bash
-conda activate vecset && cd vecset   # Python 3.11, PyTorch 2.6+cu124, SDPA
-pip install -e .                     # editable install (needed once)
+# LS6 (current): the env is `vset`, NOT `vedit` -- $WORK sits at ~99% of its 3M-file
+# quota, so a new env there fails. py3.11 / torch 2.8.0+cu128 / pytorch3d / torch_cluster.
+source /work/09030/shngt/ls6/anaconda3/etc/profile.d/conda.sh && conda activate vset
+# Vista (legacy): conda activate vedit
 ```
+Run scripts from their own directory (`vecset/` or `crossdecode_reimpl/`) — there is no
+`setup.py`, so `pip install -e .` does not apply; imports resolve via cwd or `PYTHONPATH`.
+Package list: `requirements-ls6.txt`. Arch differs per system: **Vista = aarch64 (GH200),
+LS6 = x86_64 (A100)** → rebuild per-arch, never copy.
 
-## Data
-- Preprocessed `.npz`: `../data/shapenet_npz/03001627/<model_id>.npz`
-- Splits: `../data/shapenet_npz/shapenet_{train,val}.csv`
-- Fields: `vol_points/sdf`, `near_points/sdf`, `surface_points/normals`, `occ_grid_{64,128}`
+**flash-attn on LS6:** prebuilt wheels need GLIBC 2.32 and LS6 has 2.28 — they import-fail.
+Build from source (`FLASH_ATTENTION_FORCE_BUILD=TRUE FLASH_ATTN_CUDA_ARCHS=80`, gcc/12.2.0 +
+cuda/12.8, ~8 min); without it both `models/utils.py` fall back to SDPA, which is equivalent
+here since `window_size` is never set. Measured: flash-attn changes neither speed nor memory
+for this model — attention over 1024 latents is not the bottleneck, the dim-1024 trunk FF is.
+
+## Data (three sets — mind the preprocessing gap)
+- **Ours (watertight):** `../data/shapenet_npz_spher/<synset>/<id>.npz` — full ShapeNet, 55 cats. `pcu.make_mesh_watertight` → `mesh2sdf`. Splits `../data/shapenet_npz_spher/shapenet_{train,val}.csv`.
+- **Canonical (sp53252, `1zb/sdf_gen` sphere variant, NOT watertight):** `/scratch/09034/sp53252/hygen/shapenet_sph_pts_npz/<id>.obj.npz` — 50110 flat. Same sphere normalization, raw mesh + `mesh2sdf`.
+- **OOD (Objaverse):** `../data/objaverse_{ood,hard}_npz/` — regenerate via `crossdecode_reimpl/prep_objaverse_ood.py`.
+- Fields: `vol_points/sdf`, `near_points/sdf`, `surface_points/normals` (ours adds `occ_grid_{64,128}`).
+- ⚠️ **Watertight (ours) vs raw (canonical) → different target geometry; CD is NOT comparable across the two.**
 
 ## Key files
 | File | Role |
 |------|------|
 | `models/pointnet_ae.py` | PointNet encoder, DeepSDF/PC/Occ decoders |
-| `models/autoencoder.py` | VecSet transformer AE, cross-attn + patch PC decoders |
+| `models/autoencoder.py` | VecSet transformer AE; cross-attn SDF/PC + patch PC decoders (`qk_norm` supported) |
 | `engines/engine_ae.py` | Training loop: SDF, Chamfer, occ, consistency losses |
-| `utils/shapenet.py` | Dataset loader |
-| `utils/model_builder.py` | Model builder, checkpoint loader, encode/decode helpers |
+| `utils/{shapenet,geometry,model_builder}.py` | Loader; SDF grid/MC/Chamfer; build+encode/decode helpers |
 | `configs/base.yaml` | Default hyperparameters |
-| `utils/geometry.py` | Shared geometry: SDF grid, marching cubes, Chamfer distance |
-| `eval/evaluate_mesh.py` | SDF eval via marching cubes + Chamfer; PC eval direct |
-| `eval/diagnose_sdf_failures.py` | Per-shape SDF diagnosis: neg_frac, bbox_diag, CD across runs |
-| `models/rectified_flow.py` | Rectified flow for latent generation |
-| `train_flow.py` / `sample_flow.py` / `cache_latents.py` | Flow pipeline |
+| `eval/evaluate_mesh.py` | SDF eval (MC + Chamfer); PC eval direct |
+| `eval/eval_cross_consistency.py` | PC↔SDF-mesh inter-decoder agreement |
+| `crossdecode_reimpl/` | Working copy of sp53252 VecSet (train+eval); loads their checkpoints |
+| `crossdecode_reimpl/{recon_gt_reimpl,consistency_reimpl}.py`, `eval/pointnet_ood_eval.py` | recon-vs-GT + consistency on reimpl / PointNet, incl. OOD |
 
-## Training
+## Training / Eval
 ```bash
-python train.py configs/<config>.yaml [key=value overrides]
-# e.g. python train.py configs/pointnet_both_surfel.yaml decoder.lambda_pc=2.0
+python train.py configs/<config>.yaml [key=value ...]
 ```
-Configs: `pointnet_{sdf,pc,both_surfel,both_surfel_crosscons_ramp}.yaml`, `vecset_{both_xattn_pc,patch_{sdf,pc,both}}.yaml`.
+Reimpl (sp53252) training on LS6 — `crossdecode_reimpl/train_ls6.slurm` (multi-node, 3 GPU/node):
+```bash
+sbatch -N 2 train_ls6.slurm            # knobs: NAME MODE BS ACCUM BF16_COMM CKPT RESUME
+```
+Measured on 2 nodes (6× A100-40G), SDF mode: **89.7 shapes/s = 8.4 min/epoch** with
+`CKPT=1 BF16_COMM=1 BS=32` — 6.9× the naive config. Gradient checkpointing is the big win
+(BS 32 uses *less* memory than BS 8 without it); bf16 gradient compression is lossy, set
+`BF16_COMM=0` for exact fidelity. **The cap is effective batch, not hardware**: shp1 used
+eff 224, so BS 32 allows only ~7 ranks; more nodes either shrink BS (per-GPU throughput
+collapses) or inflate lr (the `[[vecset-trunk-norm-instability]]` regime). ~4.5 days to
+shp1 parity (765 epochs); `gpu-a100` caps at 8 nodes / 48h so long runs need `RESUME`.
+
+Metric convention: `chamfer_l2sq` = squared-L2, summed both directions, ×10³ (`utils/geometry.py`).
+Reimpl `eval.py` uses linear-L2 mean/2 — **not interconvertible**; recompute under one metric before comparing.
+
+## Current state & findings (detail in auto-memory; legacy chairs work in `notes/chairs_results.md`)
+- Chairs-era detail now also lives under `vecset/notes/` — `results_consolidated.md` (whole study: protocol,
+  headline table, all ablations, confounds + retractions) and `results_sdf_pc.md` (the SDF+PC no-occ thread),
+  plus the per-topic notes (`results_{consistency,manifold,monotonic,multihead_pc}.md`,
+  `sdf_occ_hinge_investigation.md`, `gradient_conflict_analysis.md`, `latent_spectrum.md`).
+  These supersede `notes/chairs_results.md` on numbers: it predates the `lambda_normal` ablation (it lists
+  cross-cons λ=0.5 at 9.29, the current number is **8.10** with λ_n=0.1) and quotes the margin λ=1.0 row from a
+  pre-bugfix run.
+- All models are **full-ShapeNet**: PointNet (18M, done) and reimpl VecSet (400M: `shp1` SDF, `patch1` PC, `joint_nocon`).
+- Our VecSet `reimpl1k` **diverges** (24-layer trunk weight-norm runaway 395→629); QK-LN delays, doesn't fix. `[[vecset-trunk-norm-instability]]`
+- **HEADLINE — joint-training effect is capacity-dependent:** joint **helps** weak PointNet (co-regularization), **hurts** strong VecSet (capacity competition). Survives + sharpens OOD: VecSet cross-decoder consistency **collapses 3.4×** on hard Objaverse; PointNet joint still helps. `[[consistency-separate-vs-joint]] [[ood-stress-test]] [[crossdecode-probe]]`
+- **Mechanism hypothesis:** SDF head = global permutation-invariant cross-attn; patch PC head = per-token *local* fold. Conflicting priors on one set latent → competition. Decisive test = joint with the global `'pc'` displacement decoder instead of `patch` (needs a training run). PointNet has no set latent → no conflict → joint helps.
+
+## Migration → LS6
+Code (incl. `crossdecode_reimpl/`) on GitHub `shngt/hybrid-gen`. See `MIGRATION.md` for the checklist:
+carry reimpl checkpoints (15G, scp) + `shapenet_sph_pts_npz` (724G, Globus); rebuild env (x86_64); regen OOD sets.
 
 ## Monitoring
-```bash
-tensorboard --logdir output/ae/
-```
-Scalars: `loss`, `lr`, `loss_vol`, `loss_near`, `loss_eikonal`, `loss_surface`, `loss_chamfer`, `loss_occ`, `loss_consistency`, `val/pred_neg_frac`, `val/loss_vol`.
-
-## Evaluation
-- **Use DCGAN occ decoder results only** — `chairs_both_film` (FiLM) results are superseded. Canonical "SDF + PC + occ" baseline is `chairs_both_dcgan` (`output/ae/chairs_both_dcgan/`).
-
-## Top-line results (ShapeNet chairs val, 413 shapes, CD ×10³, MC 256³)
-- **Best SDF non-manifold**: cross cons λ=0.5 with λ_n=0.1 → SDF mean **8.10**, med 3.49, std 17.78.
-- **Best SDF overall**: `manifold_purehinge75_cross100_wt0.5` (simple-manifold) → SDF mean **7.71**.
-- **Best PC**: cross cons λ=1.0 → PC mean **2.85**.
-- **No-cons baseline** (`chairs_both_dcgan`): SDF mean 17.27, PC mean 2.89.
-- **All simultaneous SDF↔Occ variants (chamfer/margin/deadzone/monotonic) cause mesh contraction** (bbox_diag −10 to −12%).
-
-## Detailed results — see notes
-| Topic | File |
-|-------|------|
-| **Everything, consolidated** (protocol, headline table, all ablations, confounds + retractions) | `vecset/notes/results_consolidated.md` |
-| **SDF+PC thread** (active, no-occ: baselines, cross-cons, multi-head, generation, agreement) | `vecset/notes/results_sdf_pc.md` |
-| Cross-cons + simultaneous SDF↔Occ (full PC/SDF tables, occ-as-SDF runs) | `vecset/notes/results_consistency.md` |
-| Manifold-shape consistency (simple vs flow) + logit-target hinge investigation | `vecset/notes/results_manifold.md` |
-| Pairwise monotonic SDF↔Occ (per-shape diagnostic vs seeds) | `vecset/notes/results_monotonic.md` |
-| Prob-vs-logit hinge double-saturation root cause | `vecset/notes/sdf_occ_hinge_investigation.md` |
-| Gradient conflict analysis | `vecset/notes/gradient_conflict_analysis.md` |
-
-## Code notes
-- `engines/engine_ae.py` dispatches on `decoder.sdf_occ_consistency_type`: `chamfer` (surface-face Chamfer+normal), `margin` (hinge-on-sign), `deadzone` (margin with dead zone near boundary), `l2` (direct L2 between two SDF outputs — requires `occ_loss_type: sdf_l1/sdf_l2`), `monotonic` (pairwise ranking hinge on sign(Δs)·Δℓ). Margin/deadzone controlled by `sdf_occ_margin{,_n_samples,_sharpness,_detach_sdf}`. Monotonic controlled by `sdf_occ_pairwise_{n_pairs, margin, drop_eps_ds, frac_inside, use_gt_sdf, detach_sdf, softsign_sharpness, target_space}`; `target_space ∈ {logit (default), prob}` swaps between raw-logit and sigmoid-space inputs.
-- **Deadzone target space:** `sdf_occ_deadzone_target_space ∈ {prob, logit}` (default `logit`); `sdf_occ_deadzone_logit_scale` (default 5.0) scales the linear region. Logit target avoids the σ·sech² double saturation diagnosed in the prob variant.
-- `decoder.sdf_occ_consistency_end_epoch` (exclusive upper bound) supports non-overlapping schedules.
-- `occ_loss_type: sdf_l1 | sdf_l2` reinterprets the DCGAN occ decoder output as a dense SDF, supervised on `sdf_grid_64`. Used in `occsdfl1`/`occsdfl2` runs.
-- Model `forward()` in both `pointnet_ae.py` and `autoencoder.py` takes an `active` kwarg (set of `{'sdf','pc','occ'}`); inactive decoders are skipped. `active=None` preserves prior behaviour.
-- **Manifold-shape consistency** (`use_manifold_consistency: true`): runs the same cross-cons + SDF↔Occ losses on synthetic latents (interp+noise via `build_manifold_latents`, or flow-sampled via `flow_manifold_ckpt`). Gating decoupled from train-shape cons — `do_cross`/`do_sdf_occ` key off active-set + epoch window, so train-shape weights can be 0 with manifold-side still on. `manifold_sdf_occ_weight` (defaults to `sdf_occ_consistency_weight`) sets the manifold-side hinge weight independently.
-- **Slim DCGAN occ decoder** (`occ_decoder_type: dcgan_slim`): low-rank bottleneck FC (`voxel_bottleneck_channels`, default 4) decoupled from conv-stack width (`voxel_base_channels`). With latent=256, C_bot=4, C=32 the decoder is ~270k params (5× smaller than DCGAN base=64) — used in `chairs_both_dcgan_slim*`.
-- **Val loop now consumes `cat(vol, near)` like train** (`utils/shapenet.py`). Logs `val/loss_vol` and `val/pred_neg_frac`. `pred_neg_frac` (fraction of val SDF queries < 0) is a single robust scalar that catches "all-positive SDF" collapses missed by `loss_near`/`loss_near_p99`/`sdf_sign_err`/`loss_vol`.
-- **Multi-head PC decoder** (`decoder.pc_head_sizes: [n0, n1, ...]`, arXiv 2505.19057): M parallel FC heads on the shared latent, final cloud = concat; null = single-head (old checkpoints load unchanged). Loss = mean over heads of surfel/Chamfer vs full GT (`multihead_pc_loss` in `engine_ae.py`); cross-cons and eval consume the concat. Compare runs via `val/loss_chamfer_concat`, NOT `val/loss_chamfer` (per-head avg). Setup + runs: `vecset/notes/results_multihead_pc.md`.
+`tensorboard --logdir output/ae/` — `loss`, `loss_{vol,near,eikonal,surface,chamfer,occ,consistency}`, `val/pred_neg_frac`, `val/loss_vol`.

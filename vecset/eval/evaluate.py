@@ -51,6 +51,8 @@ def main():
     parser.add_argument('--n-points',        type=int, default=8192,
                         help='Surface points sampled for Chamfer')
     parser.add_argument('--split',           default='val', choices=['train', 'val'])
+    parser.add_argument('--val-csv',         default=None,
+                        help='Explicit split CSV; overrides cfg.data.{split}_csv and the default')
     parser.add_argument('--max-shapes',      type=int, default=None)
     parser.add_argument('--only', nargs='+', choices=['sdf', 'pc', 'occ', 'convonet'], default=None,
                         help='Restrict to a subset of decoders (default: all applicable)')
@@ -62,6 +64,8 @@ def main():
                         help='Resolution of voxel grid for ConvONet IoU evaluation')
     parser.add_argument('--convonet-chunk', type=int, default=32768,
                         help='Query chunk size for ConvONet voxel-grid eval')
+    parser.add_argument('--sdf-chunk', type=int, default=100_000,
+                        help='Points per SDF decoder forward pass (default 100k)')
     cli = parser.parse_args()
 
     cfg = load_config(cli.config, cli.overrides if cli.overrides else None)
@@ -127,16 +131,22 @@ def main():
     needs_occ_grid = eval_occ or eval_convonet
     dataset_occ_res = (cli.convonet_resolution if eval_convonet else
                        (cli.occ_resolution if eval_occ else 0))
+    # Respect the config's split CSV (and an optional CLI override) instead of
+    # silently defaulting to <folder>/shapenet_{split}.csv — needed to eval on a
+    # specific held-out set (e.g. a common-clean split shared across models).
+    csv_path = cli.val_csv or getattr(cfg.data, f'{cli.split}_csv', None)
     dataset = ShapeNet(
         split=cli.split,
         sdf_sampling=False,
         surface_sampling=True, surface_size=cfg.model.point_cloud_size,
         gt_pc_size=cli.n_points,
         dataset_folder=cfg.data.folder,
+        csv_path=csv_path,
         augment=False,
         occ_resolution=dataset_occ_res,
         categories=getattr(cfg.data, 'categories', None),
     )
+    print(f'Eval split CSV: {csv_path or "(default) " + cfg.data.folder + "/shapenet_" + cli.split + ".csv"}')
     loader = torch.utils.data.DataLoader(
         dataset, batch_size=1, shuffle=False,
         num_workers=4, drop_last=False,
@@ -211,7 +221,8 @@ def main():
                     cn_pred, occ_gt.squeeze().numpy().astype(bool)))
 
             if eval_sdf:
-                sdf_vol = query_sdf_grid(model, latent, cli.mesh_resolution, device)
+                sdf_vol = query_sdf_grid(model, latent, cli.mesh_resolution, device,
+                                         chunk=cli.sdf_chunk)
                 mesh    = extract_mesh(sdf_vol, cli.mesh_resolution)
                 if mesh is None or len(mesh.faces) == 0:
                     n_skipped_mesh += 1
@@ -238,15 +249,15 @@ def main():
         print(f'Saved {path}')
         print(json.dumps(payload, indent=2))
 
-    if eval_sdf and sdf_chamfer_vals:
-        arr = np.array(sdf_chamfer_vals)
+    if eval_sdf:
+        arr = np.array(sdf_chamfer_vals) if sdf_chamfer_vals else np.array([])
         _dump(f'eval_mesh_r{cli.mesh_resolution}_{cli.split}{_ep_suffix}.json', {
             'decoder_mode':   'sdf',
-            'n_shapes':       len(arr),
+            'n_shapes':       int(arr.size),
             'n_skipped':      n_skipped_mesh,
-            'chamfer_mean':   float(arr.mean()),
-            'chamfer_median': float(np.median(arr)),
-            'chamfer_std':    float(arr.std()),
+            'chamfer_mean':   float(arr.mean()) if arr.size else None,
+            'chamfer_median': float(np.median(arr)) if arr.size else None,
+            'chamfer_std':    float(arr.std()) if arr.size else None,
             'resolution':     cli.mesh_resolution,
             'n_points':       cli.n_points,
             'split':          cli.split,

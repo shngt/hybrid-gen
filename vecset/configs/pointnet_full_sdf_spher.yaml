@@ -1,0 +1,37 @@
+# PointNet+DeepSDF, SDF-only, full ShapeNet (spher, 55 synsets), no consistency.
+# Companion to the VecSet full-ShapeNet no-cons baselines
+# (vecset_full_sdf_ld32_noeik_midlr_spher_aug). PointNet is canonical-frame,
+# so augment stays OFF (unlike the VecSet runs). 150 epochs on 47k shapes ~
+# matches the total-samples budget of the 1000-epoch chairs PointNet runs.
+model:
+  arch: pointnet_deepsdf
+  point_cloud_size: 8192
+  use_checkpoint: false
+  use_normals: false
+  latent_dim: 256
+  enc_dims: [64, 128, 1024]
+  enc_fc_dim: 512
+  sdf_hidden_dim: 512
+  n_sdf_layers: 8
+  sdf_dropout: 0.2
+  sdf_skip_layer: 4
+  pc_hidden_dim: 256
+decoder:
+  active: [sdf]
+  lambda_pc: 1.0
+  use_eikonal: false
+  use_consistency: false
+  sdf_clamp: 0.1
+train:
+  epochs: 150
+  warmup_epochs: 5
+  batch_size: 32
+  accum_iter: 2
+optimizer:
+  blr: 5.0e-4
+  weight_decay: 1.0e-4
+data:
+  folder: /scratch/09030/shngt/3d_joint_rep/data/shapenet_npz_spher
+  augment: false
+output_dir: output/ae/pointnet_full_sdf_spher
+log_dir: output/ae/pointnet_full_sdf_spher

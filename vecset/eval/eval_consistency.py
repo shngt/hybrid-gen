@@ -67,6 +67,8 @@ def main():
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--output_dir', default=None)
     parser.add_argument('--data_folder', default=None)
+    parser.add_argument('--val_csv', default=None, help='Explicit val split CSV')
+    parser.add_argument('--max_shapes', type=int, default=None, help='Cap shapes for speed')
     args = parser.parse_args()
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -142,9 +144,12 @@ def main():
             surface_size=ae_cfg.model.point_cloud_size,
             gt_pc_size=args.n_points,
             dataset_folder=data_folder,
+            csv_path=args.val_csv,
             augment=False,
             categories=getattr(ae_cfg.data, 'categories', None),
         )
+        if args.max_shapes:
+            dataset = torch.utils.data.Subset(dataset, range(min(len(dataset), args.max_shapes)))
         print(f"Encoding {len(dataset)} val shapes...")
 
         use_normals = ae_cfg.model.use_normals
