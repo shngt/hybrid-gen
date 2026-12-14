@@ -68,6 +68,7 @@ def evaluate(model: torch.nn.Module, criterion: torch.nn.Module,
     pc_near_only       = getattr(args, 'pc_near_only', False)
     pc_far_cap         = getattr(args, 'pc_far_cap', 0.0)
     pc_far_weight      = getattr(args, 'pc_far_weight', 0.0)
+    nvf_sdf_weight     = getattr(args, 'nvf_sdf_weight', 1.0)
 
     model.eval()
     metric_logger = misc.MetricLogger(delimiter="  ")
@@ -190,6 +191,24 @@ def evaluate(model: torch.nn.Module, criterion: torch.nn.Module,
                                  vol_iou=calc_iou(sdf[:, :1024],     labels[:, :1024],     threshold).item(),
                                  near_iou=calc_iou(sdf[:, 1024:2048], labels[:, 1024:2048], threshold).item())
 
+        elif mode == 'sdf_nvfq':    # matched-query control: SDF on vol/near+surface and on the NVF queries
+            n_sdf = n_query // 2
+            sdf_q = points[:, :n_sdf]; nvf_q = points[:, n_sdf:]; ns = surface.shape[1]
+            out = model(surface, torch.cat([sdf_q, surface, nvf_q], dim=1), decoder_names=['sdf'])
+            sdf = out['outputs']['sdf'].squeeze(-1)
+            loss_vol     = criterion(sdf[:, :1024],     labels[:, :1024])
+            loss_near    = criterion(sdf[:, 1024:2048], labels[:, 1024:2048])
+            loss_surface = sdf[:, n_sdf:n_sdf+ns].abs().mean()
+            loss_nvf     = criterion(sdf[:, n_sdf+ns:], labels[:, n_sdf:])
+            loss = loss_vol + 10 * loss_near + loss_surface + nvf_sdf_weight * loss_nvf
+            threshold = 0
+            metric_logger.update(loss=loss.item(), loss_vol=loss_vol.item(),
+                                 loss_near=loss_near.item(), loss_surface=loss_surface.item(),
+                                 loss_nvf=loss_nvf.item(),
+                                 vol_iou=calc_iou(sdf[:, :1024],     labels[:, :1024],     threshold).item(),
+                                 near_iou=calc_iou(sdf[:, 1024:2048], labels[:, 1024:2048], threshold).item(),
+                                 nvf_iou=calc_iou(sdf[:, n_sdf+ns:], labels[:, n_sdf:], threshold).item())
+
         elif mode == 'joint_nvf':   # SDF on vol/near+surface (our recipe); pc on NVF queries (plain L1)
             n_sdf = n_query // 2
             sdf_q = points[:, :n_sdf]; nvf_q = points[:, n_sdf:]; ns = surface.shape[1]
@@ -229,6 +248,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     pc_near_only       = getattr(args, 'pc_near_only', False)
     pc_far_cap         = getattr(args, 'pc_far_cap', 0.0)
     pc_far_weight      = getattr(args, 'pc_far_weight', 0.0)
+    nvf_sdf_weight     = getattr(args, 'nvf_sdf_weight', 1.0)
 
     model.train(True)
     metric_logger = misc.MetricLogger(delimiter="  ")
@@ -395,6 +415,20 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                     loss_pc = loss_vol_pc + pc_near_weight * loss_near_pc
                 loss = loss_vol + 10 * loss_near + loss_surface + pc_weight * loss_pc
 
+            # ---- Matched-query control: SDF-only, also supervised on joint_nvf's NVF queries ----
+            # Same query layout as joint_nvf ([vol, near] + surface + nvf), but the nvf slice gets
+            # an SDF L1 (labels from _nvfsdf) instead of the pc head's displacement L1.
+            elif mode == 'sdf_nvfq':
+                n_sdf = n_query // 2
+                sdf_q = points[:, :n_sdf]; nvf_q = points[:, n_sdf:]; ns = surface.shape[1]
+                out = model(surface, torch.cat([sdf_q, surface, nvf_q], dim=1), decoder_names=['sdf'])
+                sdf = out['outputs']['sdf'].squeeze(-1)
+                loss_vol     = criterion(sdf[:, :1024],     labels[:, :1024])
+                loss_near    = criterion(sdf[:, 1024:2048], labels[:, 1024:2048])
+                loss_surface = sdf[:, n_sdf:n_sdf+ns].abs().mean()
+                loss_nvf     = criterion(sdf[:, n_sdf+ns:], labels[:, n_sdf:])
+                loss = loss_vol + 10 * loss_near + loss_surface + nvf_sdf_weight * loss_nvf
+
             # ---- Joint: SDF on vol/near (our recipe) + pc on NVF-faithful queries ----
             elif mode == 'joint_nvf':
                 n_sdf = n_query // 2                        # vol+near count; nvf is the rest
@@ -409,7 +443,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                 loss = loss_vol + 10 * loss_near + loss_surface + pc_weight * loss_pc
 
             else:
-                raise ValueError(f"Unknown mode '{mode}'. Expected 'sdf', 'sdf_sobolev', 'pc', 'patch', 'joint', 'joint_pc', or 'joint_nvf'.")
+                raise ValueError(f"Unknown mode '{mode}'. Expected 'sdf', 'sdf_sobolev', 'pc', 'patch', 'joint', 'joint_pc', 'joint_nvf' or 'sdf_nvfq'.")
 
         loss_value = loss.item()
 
@@ -436,7 +470,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
 
         metric_logger.update(loss=loss_value)
 
-        if mode in ('sdf', 'sdf_sobolev', 'joint', 'joint_pc', 'joint_nvf'):
+        if mode in ('sdf', 'sdf_sobolev', 'joint', 'joint_pc', 'joint_nvf', 'sdf_nvfq'):
             metric_logger.update(loss_vol=loss_vol.item())
             metric_logger.update(loss_near=loss_near.item())
             metric_logger.update(loss_surface=loss_surface.item())
@@ -446,6 +480,9 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
 
         if mode == 'joint_nvf':
             metric_logger.update(loss_pc=loss_pc.item())
+
+        if mode == 'sdf_nvfq':
+            metric_logger.update(loss_nvf=loss_nvf.item())
 
         if mode in ('pc', 'joint_pc'):
             metric_logger.update(loss_pc=loss_pc.item(),

@@ -34,10 +34,12 @@ class Objaverse(data.Dataset):
         return_sdf=True,
         nvf=False,
         nvf_joint=False,
+        nvf_sdf=False,
         ):
 
         self.nvf = nvf
-        self.nvf_joint = nvf_joint
+        self.nvf_joint = nvf_joint or nvf_sdf   # nvf_sdf (mode sdf_nvfq) uses the same [vol, near, nvf] layout
+        self.nvf_sdf = nvf_sdf
         self.surface_size = surface_size
 
         self.transform = transform
@@ -222,9 +224,21 @@ class Objaverse(data.Dataset):
                     closest = torch.zeros_like(points)
                 m = 2 * self.sdf_size
                 ni = np.random.default_rng().choice(nq.shape[0], m, replace=nq.shape[0] < m)
+                # sdf_nvfq (matched-query control): real SDF labels at the same NVF points, from the
+                # parallel _nvfsdf dir (data_prep/gen_nvf_sdf.py); joint_nvf keeps zero placeholders.
+                if getattr(self, 'nvf_sdf', False):
+                    lp = os.path.join(base + '_nvfsdf', rel)
+                    if not os.path.exists(lp):
+                        return self.__getitem__(np.random.randint(self.__len__()))
+                    with np.load(lp) as ld:
+                        nvf_lab = torch.from_numpy(ld['nvf_sdf'][ni]).float()
+                else:
+                    nvf_lab = torch.zeros(m)
                 points  = torch.cat([points,  torch.from_numpy(nq[ni]).float()], 0)
                 closest = torch.cat([closest, torch.from_numpy(nc[ni]).float()], 0)
-                sdf     = torch.cat([sdf, torch.zeros(points.shape[0] - sdf.shape[0])], 0)
+                sdf     = torch.cat([sdf, nvf_lab], 0)
+            elif getattr(self, 'nvf_sdf', False):   # a control sample without its extra queries would break the batch
+                return self.__getitem__(np.random.randint(self.__len__()))
 
         if self.transform:
             surface, points = self.transform(surface, points)
