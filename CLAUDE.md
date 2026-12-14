@@ -56,6 +56,8 @@ Scalars: `loss`, `lr`, `loss_vol`, `loss_near`, `loss_eikonal`, `loss_surface`, 
 ## Detailed results — see notes
 | Topic | File |
 |-------|------|
+| **Everything, consolidated** (protocol, headline table, all ablations, confounds + retractions) | `vecset/notes/results_consolidated.md` |
+| **SDF+PC thread** (active, no-occ: baselines, cross-cons, multi-head, generation, agreement) | `vecset/notes/results_sdf_pc.md` |
 | Cross-cons + simultaneous SDF↔Occ (full PC/SDF tables, occ-as-SDF runs) | `vecset/notes/results_consistency.md` |
 | Manifold-shape consistency (simple vs flow) + logit-target hinge investigation | `vecset/notes/results_manifold.md` |
 | Pairwise monotonic SDF↔Occ (per-shape diagnostic vs seeds) | `vecset/notes/results_monotonic.md` |

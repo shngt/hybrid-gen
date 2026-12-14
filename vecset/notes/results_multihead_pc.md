@@ -84,8 +84,46 @@ individually better than the fine head (CD 0.0789 vs 0.0827, normals 0.78 vs
   cross-cons and occ-bearing variants (prev best 2.85).
 
 ## Results — round 2 (cross100_wt0.5 2×2)
-(TBD — `pointnet_both_surfel_1k_cross100_wt0.5` and
-`pointnet_both_surfel_1k_mh4096x2_cross100_wt0.5` finish ~2026-06-11 morning.
-Key questions: does cross-cons fix the SDF tail without occ (dcgan family:
-17.3 → 8.1)? Does multi-head stack with cross-cons on PC? Does the concat
-cloud make cross-cons stronger/weaker?)
+
+**STATUS (2026-12-14): both runs TRAINED to ep999, NEITHER EVALUATED.**
+`pointnet_both_surfel_1k_cross100_wt0.5` (15h57m) and
+`pointnet_both_surfel_1k_mh4096x2_cross100_wt0.5` (16h47m) both have
+`checkpoint-999.pth` and clean final val logs. Neither directory contains
+`eval_mesh_r256_val.json` or `eval_pc_val.json`. The round-2 questions are
+unanswered purely because the evals were never launched.
+
+### Epoch-999 val scalars (all that exists)
+
+| | no cons (mh4096x2) | single-head + cross | mh4096x2 + cross |
+|---|---|---|---|
+| `val/loss_chamfer_concat` | 0.0816 | 0.0830 (single-head) | 0.0820 |
+| `val/loss_vol` | 0.0100 | 0.0103 | 0.0102 |
+| `val/loss_near_p99` | 0.0734 | 0.0746 | **0.0737** |
+| `val/pred_neg_frac` | 0.4347 | **0.3415** | 0.4792 |
+| `val/loss_normal_pc` | 0.811 | 0.850 | 0.824 |
+
+**One signal worth acting on.** `pred_neg_frac` is the most reliable detector of
+field collapse / contraction in this project. Cross-cons on a SINGLE head drops it
+21% below the no-cons reference (0.342 vs 0.435) — the contraction signature seen
+across the occ-bearing family. With multi-head it moves the OTHER way, to 0.479.
+If that holds under marching cubes, multi-head doesn't merely stack with
+cross-cons, it *protects against* the contraction cross-cons otherwise induces.
+Unconfirmed — a prediction from one scalar.
+
+`loss_near_p99` (best proxy for SDF Chamfer median) slightly favours mh + cross
+(0.0737 vs 0.0746).
+
+### To close it
+
+```bash
+conda activate vecset && cd vecset
+python eval/evaluate_mesh.py configs/pointnet_both_surfel_1k_cross100_wt0.5.yaml --resolution 256
+python eval/evaluate_mesh.py configs/pointnet_both_surfel_1k_mh4096x2_cross100_wt0.5.yaml --resolution 256
+```
+
+One invocation scores SDF and PC together (both decoders active). Key questions:
+does cross-cons fix the SDF tail without occ (dcgan family: 17.3 → 8.1, no-occ
+baseline 16.5)? Does multi-head stack with cross-cons on PC? Does the concat cloud
+make cross-cons stronger or weaker?
+
+Full thread write-up: `results_sdf_pc.md`.

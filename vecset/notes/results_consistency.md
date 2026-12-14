@@ -47,6 +47,11 @@ ShapeNet chairs val, 413 shapes, CD ×10³, ckpt epoch-999 unless noted.
 - **Non-overlapping schedule (100→500 occ-chamfer, then 500+ cross) is competitive (9.24)** but no longer best; running SDF↔Occ *before* SDF↔PC avoids the interference seen when both losses act simultaneously.
 - **All simultaneous SDF-occ consistency variants cause mesh contraction.** Diagnosed via `eval/diagnose_sdf_failures.py` at res=64: margin, deadzone+margin, deadzone+nomargin all reduce neg_frac from 0.065 (baseline) to ~0.049 and bbox_diag from 2.37 to ~1.97, with 1–4 shapes producing no mesh. The dead zone does not help — the contracting gradient comes from voxels outside it. Chamfer-type cons does not contract (neg_frac/bbox_diag near baseline) but causes surface distortion instead. The non-overlapping schedule avoids contraction entirely.
 - Margin SDF↔Occ (13.06) is gentler than overlapping chamfer SDF↔Occ (15.17) but still worse than cross-cons-only.
+- **CAVEAT (2026-12-14): the margin λ=1.0 row above (13.06 / 4.00 / 30.59) is the PRE-BUGFIX run.** Those numbers live in
+  `chairs_both_dcgan_cons500_occmargin500_wt1.0.prebugfix_backup/eval_mesh_r256_val.json`. The current post-fix directory
+  `chairs_both_dcgan_cons500_occmargin500_wt1.0/` reports **76.47 mean / 29.41 med** — a 6× difference, and it is the
+  contraction-failure tier, not the gentle tier. Settle which is the number of record before quoting the margin row again.
+  (The detach row, 13.10 / 4.84 / 28.54, comes from the non-backup `_occmargindetach500_wt1.0/` directory.)
 - `sdf_occ_margin_detach_sdf=true` does **not** isolate SDF quality (13.10 ≈ 13.06 no-detach). Detaching `sdf_pred` stops the gradient through SDF decoder weights but not through the **shared encoder**: the loss depends on `occ_logits = occ_decoder(latent)`, so the encoder still receives an update that changes what the SDF decoder reads downstream. True isolation requires also detaching `latent` before the occ forward.
 - Chamfer SDF↔Occ at λ=0.1 (81.88) is **worse** than at λ=1.0 (15.17) — small weight destabilises SDF rather than softening the constraint; 2/413 meshes failed. Do not treat SDF↔Occ chamfer as a "smaller-is-safer" knob.
 - λ=1.0 both-cons with legacy BCE SDF-Occ loss (77.27) is an outlier from pre-commit-`8e8f9ed` BCE implementation; not comparable to newer chamfer/margin runs.
