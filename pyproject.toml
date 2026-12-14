@@ -5,12 +5,15 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "einops>=0.8.2",
     "huggingface-hub>=2.6.0",
     "libigl>=2.6.3",
     "mesh2sdf-cuda",
     "point-cloud-utils",
+    "pymcubes>=0.1.6",
     "scikit-image>=0.26.0",
     "scipy>=1.18.1",
+    "tensorboard>=2.22.0",
     "torch>=2.15.0",
     "torch-cluster>=1.6.3",
     "torchvision>=0.29.2",
@@ -47,6 +50,7 @@ torch-cluster = [{ requirement = "torch", match-runtime = true }]
 # torch extensions reject -> force system gcc. GB200 = sm_100 ("10.0").
 [tool.uv.extra-build-variables]
 point-cloud-utils = { CC = "/usr/bin/gcc", CXX = "/usr/bin/g++" }
+pymcubes = { CC = "/usr/bin/gcc", CXX = "/usr/bin/g++" }
 mesh2sdf-cuda = { CC = "/usr/bin/gcc", CXX = "/usr/bin/g++", TORCH_CUDA_ARCH_LIST = "10.0" }
 torch-cluster = { CC = "/usr/bin/gcc", CXX = "/usr/bin/g++", TORCH_CUDA_ARCH_LIST = "10.0", FORCE_CUDA = "1" }
 
