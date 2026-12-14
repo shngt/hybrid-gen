@@ -64,6 +64,13 @@ Metric convention: `chamfer_l2sq` = squared-L2, summed both directions, ×10³ (
 Reimpl `eval.py` uses linear-L2 mean/2 — **not interconvertible**; recompute under one metric before comparing.
 
 ## Current state & findings (detail in auto-memory; legacy chairs work in `notes/chairs_results.md`)
+- Chairs-era detail now also lives under `vecset/notes/` — `results_consolidated.md` (whole study: protocol,
+  headline table, all ablations, confounds + retractions) and `results_sdf_pc.md` (the SDF+PC no-occ thread),
+  plus the per-topic notes (`results_{consistency,manifold,monotonic,multihead_pc}.md`,
+  `sdf_occ_hinge_investigation.md`, `gradient_conflict_analysis.md`, `latent_spectrum.md`).
+  These supersede `notes/chairs_results.md` on numbers: it predates the `lambda_normal` ablation (it lists
+  cross-cons λ=0.5 at 9.29, the current number is **8.10** with λ_n=0.1) and quotes the margin λ=1.0 row from a
+  pre-bugfix run.
 - All models are **full-ShapeNet**: PointNet (18M, done) and reimpl VecSet (400M: `shp1` SDF, `patch1` PC, `joint_nocon`).
 - Our VecSet `reimpl1k` **diverges** (24-layer trunk weight-norm runaway 395→629); QK-LN delays, doesn't fix. `[[vecset-trunk-norm-instability]]`
 - **HEADLINE — joint-training effect is capacity-dependent:** joint **helps** weak PointNet (co-regularization), **hurts** strong VecSet (capacity competition). Survives + sharpens OOD: VecSet cross-decoder consistency **collapses 3.4×** on hard Objaverse; PointNet joint still helps. `[[consistency-separate-vs-joint]] [[ood-stress-test]] [[crossdecode-probe]]`

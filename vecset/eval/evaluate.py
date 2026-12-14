@@ -54,8 +54,16 @@ def main():
     parser.add_argument('--val-csv',         default=None,
                         help='Explicit split CSV; overrides cfg.data.{split}_csv and the default')
     parser.add_argument('--max-shapes',      type=int, default=None)
-    parser.add_argument('--only', nargs='+', choices=['sdf', 'pc', 'occ'], default=None,
+    parser.add_argument('--only', nargs='+', choices=['sdf', 'pc', 'occ', 'convonet'], default=None,
                         help='Restrict to a subset of decoders (default: all applicable)')
+    parser.add_argument('--convonet-n-input', type=int, default=3000,
+                        help='Surface points fed to ConvONet encoder (matches training)')
+    parser.add_argument('--convonet-input-noise', type=float, default=0.005,
+                        help='Gaussian σ added to ConvONet inputs (matches training)')
+    parser.add_argument('--convonet-resolution', type=int, default=64,
+                        help='Resolution of voxel grid for ConvONet IoU evaluation')
+    parser.add_argument('--convonet-chunk', type=int, default=32768,
+                        help='Query chunk size for ConvONet voxel-grid eval')
     parser.add_argument('--sdf-chunk', type=int, default=100_000,
                         help='Points per SDF decoder forward pass (default 100k)')
     cli = parser.parse_args()
@@ -99,23 +107,30 @@ def main():
 
     has_pc  = hasattr(model, 'pc_decoder')  and model.pc_decoder  is not None
     has_occ = hasattr(model, 'occ_decoder') and model.occ_decoder is not None
+    has_convonet = hasattr(model, 'convonet') and model.convonet is not None
     eval_sdf = 'sdf' in active
     eval_pc  = 'pc'  in active and has_pc
     eval_occ = 'occ' in active and has_occ
+    eval_convonet = 'convonet' in active and has_convonet
 
     if cli.only is not None:
         restrict = set(cli.only)
         eval_sdf = eval_sdf and 'sdf' in restrict
         eval_pc  = eval_pc  and 'pc'  in restrict
         eval_occ = eval_occ and 'occ' in restrict
+        eval_convonet = eval_convonet and 'convonet' in restrict
 
-    if not (eval_sdf or eval_pc or eval_occ):
+    if not (eval_sdf or eval_pc or eval_occ or eval_convonet):
         print('[ERROR] No applicable decoder to evaluate '
               f'(active={sorted(active)}, only={cli.only}).'); sys.exit(1)
 
-    print(f'Will evaluate: sdf={eval_sdf} pc={eval_pc} occ={eval_occ}')
+    print(f'Will evaluate: sdf={eval_sdf} pc={eval_pc} occ={eval_occ} convonet={eval_convonet}')
 
     # ── Dataset ───────────────────────────────────────────────────────────────
+    # ConvONet eval needs occ_grid_R for IoU reference at the same resolution.
+    needs_occ_grid = eval_occ or eval_convonet
+    dataset_occ_res = (cli.convonet_resolution if eval_convonet else
+                       (cli.occ_resolution if eval_occ else 0))
     # Respect the config's split CSV (and an optional CLI override) instead of
     # silently defaulting to <folder>/shapenet_{split}.csv — needed to eval on a
     # specific held-out set (e.g. a common-clean split shared across models).
@@ -128,7 +143,7 @@ def main():
         dataset_folder=cfg.data.folder,
         csv_path=csv_path,
         augment=False,
-        occ_resolution=(cli.occ_resolution if eval_occ else 0),
+        occ_resolution=dataset_occ_res,
         categories=getattr(cfg.data, 'categories', None),
     )
     print(f'Eval split CSV: {csv_path or "(default) " + cfg.data.folder + "/shapenet_" + cli.split + ".csv"}')
@@ -144,7 +159,18 @@ def main():
     sdf_chamfer_vals = []
     pc_chamfer_vals  = []
     occ_iou_vals     = []
+    convonet_iou_vals = []
     n_skipped_mesh   = 0
+
+    # Pre-build voxel-center query grid in [-1, 1]^3 for ConvONet IoU.
+    convonet_query_grid = None
+    if eval_convonet:
+        R = cli.convonet_resolution
+        coords = torch.linspace(-1.0, 1.0, R, device=device)
+        xx, yy, zz = torch.meshgrid(coords, coords, coords, indexing='ij')
+        convonet_query_grid = torch.stack([xx, yy, zz], dim=-1).reshape(-1, 3)
+        real_model = model.module if hasattr(model, 'module') else model
+        convonet_branch = real_model.convonet
 
     for i, batch in enumerate(tqdm(loader, total=n_eval)):
         if i >= n_eval:
@@ -173,6 +199,26 @@ def main():
                         .squeeze().cpu().numpy().astype(bool)
                 occ_iou_vals.append(_iou(
                     occ_pred, occ_gt.squeeze().numpy().astype(bool)))
+
+            if eval_convonet and occ_gt.numel() > 0:
+                # ConvONet uses its own LocalPoolPointnet on a separate input
+                # (3000 surface pts + Gaussian σ). Encode once, then query at
+                # every voxel center of the [-1,1]^3 grid (chunked).
+                B = surface.shape[0]
+                idx = torch.randperm(surface.shape[1], device=device)[:cli.convonet_n_input]
+                cn_inp = surface[:, idx, :3]
+                if cli.convonet_input_noise > 0:
+                    cn_inp = cn_inp + torch.randn_like(cn_inp) * cli.convonet_input_noise
+                planes = convonet_branch.encode(cn_inp)
+                R = cli.convonet_resolution
+                logits_flat = torch.empty(B, R * R * R, device=device)
+                Q = convonet_query_grid.shape[0]
+                for s in range(0, Q, cli.convonet_chunk):
+                    q_chunk = convonet_query_grid[s:s + cli.convonet_chunk].unsqueeze(0).expand(B, -1, -1)
+                    logits_flat[:, s:s + cli.convonet_chunk] = convonet_branch.decode(q_chunk, planes)
+                cn_pred = (logits_flat[0].view(R, R, R) > 0).cpu().numpy().astype(bool)
+                convonet_iou_vals.append(_iou(
+                    cn_pred, occ_gt.squeeze().numpy().astype(bool)))
 
             if eval_sdf:
                 sdf_vol = query_sdf_grid(model, latent, cli.mesh_resolution, device,
@@ -246,6 +292,22 @@ def main():
             'split':      cli.split,
             'epoch':      _ep,
             'checkpoint': str(ckpt_path),
+        })
+
+    if eval_convonet and convonet_iou_vals:
+        arr = np.array(convonet_iou_vals)
+        _dump(f'eval_convonet_r{cli.convonet_resolution}_{cli.split}{_ep_suffix}.json', {
+            'decoder_mode':   'convonet',
+            'n_shapes':       len(arr),
+            'iou_mean':       float(arr.mean()),
+            'iou_median':     float(np.median(arr)),
+            'iou_std':        float(arr.std()),
+            'resolution':     cli.convonet_resolution,
+            'n_input':        cli.convonet_n_input,
+            'input_noise':    cli.convonet_input_noise,
+            'split':          cli.split,
+            'epoch':          _ep,
+            'checkpoint':     str(ckpt_path),
         })
 
 

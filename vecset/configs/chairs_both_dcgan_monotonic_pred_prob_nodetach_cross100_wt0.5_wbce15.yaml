@@ -1,0 +1,77 @@
+model:
+  arch: pointnet_deepsdf
+  use_normals: true
+  point_cloud_size: 8192
+  latent_dim: 256
+  enc_dims: [64, 128, 1024]
+  enc_fc_dim: 512
+  sdf_hidden_dim: 512
+  n_sdf_layers: 8
+  sdf_dropout: 0.2
+  sdf_skip_layer: 4
+  pc_hidden_dim: 256
+
+decoder:
+  active: [sdf, pc, occ]
+  use_eikonal: false
+  sdf_clamp: 0.1
+
+  use_consistency: true
+  consistency_start_epoch: 100
+  consistency_ramp_epochs: 0
+  lambda_consistency: 0.5
+  lambda_normal: 0.1
+  bidirectional_consistency: true
+  lambda_pc: 1.0
+  lambda_normal_pc: 0.1
+  num_pc_points: 8192
+  gt_pc_size: 8192
+
+  voxel_resolution: 64
+  voxel_base_channels: 64
+  occ_decoder_type: dcgan
+  lambda_occ: 1.0
+
+  # Weighted-BCE ablation on the *winning* (no-detach) monotonic config.
+  # Detach=false + softsign_sharpness=10 already eliminates contraction
+  # (see notes/results_monotonic.md). This run tests whether class-rebalanced
+  # OCC supervision is additive on top of the structural fix.
+  #
+  # pos_weight=15 calibrated to chair class prior (~6% inside, (1-p)/p≈15).
+  # OCC-only ablation (chairs_occ_only_dcgan_wbce15) reaches val_occ_iou 0.572
+  # vs joint seed band 0.554-0.559 — pos_weight=15 is well-behaved in
+  # isolation. The detached joint wbce15 (cancelled at ep276) showed
+  # over-expansion (neg_frac=0.577), but that traces to the detach asymmetry,
+  # not pos_weight itself.
+  occ_pos_weight: 15.0
+
+  # Same monotonic SDF↔Occ as chairs_..._monotonic_pred_prob_nodetach_cross100_wt0.5
+  # — predicted SDF source, NO detach, softsign sharpness=10 lets the encoder
+  # feel a balanced pull from both sides of the hinge.
+  sdf_occ_consistency_type: monotonic
+  sdf_occ_consistency_start_epoch: 100
+  sdf_occ_consistency_weight: 0.5
+  sdf_occ_pairwise_use_gt_sdf: false
+  sdf_occ_pairwise_n_pairs: 4096
+  sdf_occ_pairwise_margin: 0.0
+  sdf_occ_pairwise_drop_eps_ds: 1.0e-3
+  sdf_occ_pairwise_frac_inside: 0.5
+  sdf_occ_pairwise_detach_sdf: false
+  sdf_occ_pairwise_softsign_sharpness: 10.0
+  sdf_occ_pairwise_target_space: prob
+
+train:
+  epochs: 1000
+  batch_size: 16
+  accum_iter: 4
+
+optimizer:
+  blr: 5.0e-4
+  weight_decay: 1.0e-4
+
+data:
+  folder: /mnt/LIVELAB_NAS/shashank/3d_joint_rep/data/shapenet_npz
+  augment: false
+
+output_dir: output/ae/chairs_both_dcgan_monotonic_pred_prob_nodetach_cross100_wt0.5_wbce15
+log_dir: output/ae/chairs_both_dcgan_monotonic_pred_prob_nodetach_cross100_wt0.5_wbce15

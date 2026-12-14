@@ -1,0 +1,71 @@
+# ConvONet tri-plane chairs baseline. Mirrors upstream
+# `pointcloud/shapenet_3plane.yaml` (Peng et al. ECCV 2020).
+#
+# This is a SOLO ConvONet run: the shared PointNet encoder, SDF, PC, and DCGAN
+# occ decoders are still constructed but have no active losses. ConvONet is a
+# parallel branch with its own LocalPoolPointnet encoder and own occupancy
+# query-point loss. Bridging to the shared encoder is deferred.
+#
+# Label caveat: GT for ConvONet queries is taken via trilinear interpolation
+# of `sdf_grid_64` (sign → occupancy). This introduces discretization error
+# vs. mesh-accurate watertight occupancy used upstream.
+
+model:
+  arch: pointnet_deepsdf
+  use_normals: false                # ConvONet input is xyz only
+  point_cloud_size: 8192            # shared encoder still reads this; unused when active=[convonet]
+  latent_dim: 256
+  enc_dims: [64, 128, 1024]
+  enc_fc_dim: 512
+  sdf_hidden_dim: 512
+  n_sdf_layers: 8
+  sdf_dropout: 0.2
+  sdf_skip_layer: 4
+  pc_hidden_dim: 256
+
+decoder:
+  active: [convonet]                # solo ConvONet — other decoders are no-ops
+  use_eikonal: false
+  use_consistency: false
+  voxel_resolution: 0               # DCGAN occ disabled
+  occ_decoder_type: none
+
+  # ConvONet tri-plane head
+  convonet:
+    enabled: true
+    n_input: 3000                   # surface points fed to ConvONet encoder
+    input_noise: 0.005              # Gaussian σ added to inputs
+    n_query: 2048                   # query points per shape
+    query_extent: 1.0               # queries uniform in [-extent, extent]^3
+    c_dim: 32                       # plane feature channels
+    plane_resolution: 64            # 64x64 per plane
+    encoder_hidden_dim: 32
+    encoder_n_blocks: 5
+    unet_depth: 4
+    unet_start_filts: 32
+    unet_merge_mode: concat
+    decoder_hidden_size: 32
+    decoder_n_blocks: 5
+    decoder_sample_mode: bilinear
+    padding: 0.1                    # ConvONet's [-0.5,0.5]+0.1 padding window
+    coord_scale: 0.5                # rescales our [-1,1] inputs into ConvONet's [-0.5,0.5]
+    scatter_type: max
+    lambda_occ: 1.0                 # weight on BCE-with-logits loss
+
+train:
+  epochs: 1000
+  batch_size: 32
+  accum_iter: 1
+
+optimizer:
+  blr: 1.0e-4
+  min_lr: 1.0e-6
+  weight_decay: 0.0
+
+data:
+  folder: /mnt/LIVELAB_NAS/shashank/3d_joint_rep/data/shapenet_npz
+  augment: false                    # MUST be false — convonet_mode breaks under rotation
+  categories: ["03001627"]          # chairs
+
+output_dir: output/ae/convonet_chairs_baseline
+log_dir: output/ae/convonet_chairs_baseline

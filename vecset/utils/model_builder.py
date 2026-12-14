@@ -19,13 +19,36 @@ def build_model(cfg, device='cpu'):
         sdf_dropout=cfg.model.sdf_dropout,
         sdf_skip_layer=cfg.model.sdf_skip_layer,
         pc_hidden_dim=cfg.model.pc_hidden_dim,
+        pc_head_sizes=(list(cfg.decoder.pc_head_sizes)
+                       if getattr(cfg.decoder, 'pc_head_sizes', None) else None),
         voxel_resolution=getattr(cfg.decoder, 'voxel_resolution', 0),
         voxel_base_channels=getattr(cfg.decoder, 'voxel_base_channels', 256),
         voxel_bottleneck_channels=getattr(cfg.decoder, 'voxel_bottleneck_channels', 4),
         occ_decoder_type=getattr(cfg.decoder, 'occ_decoder_type', 'none'),
+        occ_private_dim=getattr(cfg.decoder, 'occ_private_dim', 0),
         use_dec_projections=getattr(cfg.model, 'use_dec_projections', False),
         qk_norm=getattr(cfg.model, 'qk_norm', False),
     )
+    # ConvONet tri-plane head (PointNet arch only for now).
+    if 'pointnet' in cfg.model.arch or 'deepsdf' in cfg.model.arch:
+        cn = getattr(cfg.decoder, 'convonet', None)
+        if cn is not None and getattr(cn, 'enabled', False):
+            model_kwargs.update(
+                use_convonet=True,
+                convonet_c_dim=getattr(cn, 'c_dim', 32),
+                convonet_plane_resolution=getattr(cn, 'plane_resolution', 64),
+                convonet_encoder_hidden_dim=getattr(cn, 'encoder_hidden_dim', 32),
+                convonet_encoder_n_blocks=getattr(cn, 'encoder_n_blocks', 5),
+                convonet_unet_depth=getattr(cn, 'unet_depth', 4),
+                convonet_unet_start_filts=getattr(cn, 'unet_start_filts', 32),
+                convonet_unet_merge_mode=getattr(cn, 'unet_merge_mode', 'concat'),
+                convonet_decoder_hidden_size=getattr(cn, 'decoder_hidden_size', 32),
+                convonet_decoder_n_blocks=getattr(cn, 'decoder_n_blocks', 5),
+                convonet_decoder_sample_mode=getattr(cn, 'decoder_sample_mode', 'bilinear'),
+                convonet_padding=getattr(cn, 'padding', 0.1),
+                convonet_coord_scale=getattr(cn, 'coord_scale', 0.5),
+                convonet_scatter_type=getattr(cn, 'scatter_type', 'max'),
+            )
     if 'xattn_pc' in cfg.model.arch:
         model_kwargs['pc_decoder_layers'] = getattr(cfg.decoder, 'pc_decoder_layers', 4)
     # Scatter occ decoder kwargs only apply to the VecSet patch_pc arch we wired

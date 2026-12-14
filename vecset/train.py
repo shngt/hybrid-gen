@@ -47,6 +47,19 @@ def main(cfg, epoch_callback=None):
     augment = getattr(cfg.data, 'augment', False)
     occ_res = getattr(cfg.decoder, 'voxel_resolution', 0)
     categories = getattr(cfg.data, 'categories', None)
+    cn_cfg = getattr(cfg.decoder, 'convonet', None)
+    use_convonet = bool(cn_cfg is not None and getattr(cn_cfg, 'enabled', False))
+    cn_ds_kwargs = dict(
+        convonet_mode=use_convonet,
+        convonet_n_input=int(getattr(cn_cfg, 'n_input', 3000)) if use_convonet else 3000,
+        convonet_input_noise=float(getattr(cn_cfg, 'input_noise', 0.005)) if use_convonet else 0.005,
+        convonet_n_query=int(getattr(cn_cfg, 'n_query', 2048)) if use_convonet else 2048,
+        convonet_query_extent=float(getattr(cn_cfg, 'query_extent', 1.0)) if use_convonet else 1.0,
+    )
+    if use_convonet and augment:
+        raise ValueError(
+            "convonet_mode requires augment=False — rotation breaks the "
+            "sdf_grid label frame used to label query points.")
     dataset_train = ShapeNet(
         split='train',
         sdf_sampling=True, sdf_size=cfg.decoder.sdf_size,
@@ -57,6 +70,7 @@ def main(cfg, epoch_callback=None):
         augment=augment,
         occ_resolution=occ_res,
         categories=categories,
+        **cn_ds_kwargs,
     )
     dataset_val = ShapeNet(
         split='val',
@@ -68,6 +82,7 @@ def main(cfg, epoch_callback=None):
         augment=False,   # never augment val
         occ_resolution=occ_res,
         categories=categories,
+        **cn_ds_kwargs,
     )
     print(f"Train: {len(dataset_train)}  Val: {len(dataset_val)}")
 
@@ -113,6 +128,8 @@ def main(cfg, epoch_callback=None):
         sdf_dropout=cfg.model.sdf_dropout,
         sdf_skip_layer=cfg.model.sdf_skip_layer,
         pc_hidden_dim=cfg.model.pc_hidden_dim,
+        pc_head_sizes=(list(cfg.decoder.pc_head_sizes)
+                       if getattr(cfg.decoder, 'pc_head_sizes', None) else None),
         voxel_resolution=getattr(cfg.decoder, 'voxel_resolution', 0),
         voxel_base_channels=getattr(cfg.decoder, 'voxel_base_channels', 256),
         voxel_bottleneck_channels=getattr(cfg.decoder, 'voxel_bottleneck_channels', 4),
@@ -120,6 +137,24 @@ def main(cfg, epoch_callback=None):
         use_dec_projections=getattr(cfg.model, 'use_dec_projections', False),
         qk_norm=getattr(cfg.model, 'qk_norm', False),
     )
+    # ConvONet tri-plane head kwargs (PointNet arch only for now).
+    if use_convonet:
+        model_kwargs.update(
+            use_convonet=True,
+            convonet_c_dim=int(getattr(cn_cfg, 'c_dim', 32)),
+            convonet_plane_resolution=int(getattr(cn_cfg, 'plane_resolution', 64)),
+            convonet_encoder_hidden_dim=int(getattr(cn_cfg, 'encoder_hidden_dim', 32)),
+            convonet_encoder_n_blocks=int(getattr(cn_cfg, 'encoder_n_blocks', 5)),
+            convonet_unet_depth=int(getattr(cn_cfg, 'unet_depth', 4)),
+            convonet_unet_start_filts=int(getattr(cn_cfg, 'unet_start_filts', 32)),
+            convonet_unet_merge_mode=str(getattr(cn_cfg, 'unet_merge_mode', 'concat')),
+            convonet_decoder_hidden_size=int(getattr(cn_cfg, 'decoder_hidden_size', 32)),
+            convonet_decoder_n_blocks=int(getattr(cn_cfg, 'decoder_n_blocks', 5)),
+            convonet_decoder_sample_mode=str(getattr(cn_cfg, 'decoder_sample_mode', 'bilinear')),
+            convonet_padding=float(getattr(cn_cfg, 'padding', 0.1)),
+            convonet_coord_scale=float(getattr(cn_cfg, 'coord_scale', 0.5)),
+            convonet_scatter_type=str(getattr(cn_cfg, 'scatter_type', 'max')),
+        )
     # pc_decoder_layers only used by VecSet cross-attn PC decoder
     # if 'xattn_pc' in cfg.model.arch:
     #     model_kwargs['pc_decoder_layers'] = getattr(cfg.decoder, 'pc_decoder_layers', 4)

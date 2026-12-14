@@ -53,6 +53,7 @@ decoder:
   # PC decoder
   lambda_pc: 1.0        # Chamfer loss weight in "both" mode
   num_pc_points: 8192   # PC decoder output size
+  pc_head_sizes: null   # list of per-head point counts (multi-head decoder, arXiv 2505.19057); null = single-head. Loss = mean over heads of Chamfer vs full GT; concat cloud feeds consistency/eval.
   gt_pc_size: 8192      # GT surface points sampled for Chamfer supervision
   # Optional regularizers
   lambda_normal_pc: 0.1 # weight for normal alignment loss in surfel PC decoder (use_normals=true)

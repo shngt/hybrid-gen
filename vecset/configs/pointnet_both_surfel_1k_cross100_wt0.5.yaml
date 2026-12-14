@@ -1,0 +1,47 @@
+# Single-head SDF+PC-only + cross PC<->SDF consistency from ep100
+# (lambda=0.5, lambda_normal=0.1, bidirectional). The no-occ counterpart of
+# chairs_both_dcgan_cross100_wt0.5; isolates cross-cons vs the multi-head
+# variant (_mh4096x2_cross100_wt0.5).
+model:
+  arch: pointnet_deepsdf
+  use_normals: true
+  point_cloud_size: 8192
+  latent_dim: 256
+  enc_dims: [64, 128, 1024]
+  enc_fc_dim: 512
+  sdf_hidden_dim: 512
+  n_sdf_layers: 8
+  sdf_dropout: 0.2
+  sdf_skip_layer: 4
+  pc_hidden_dim: 256
+
+decoder:
+  active: [sdf, pc]
+  use_eikonal: false
+  sdf_clamp: 0.1
+  use_consistency: true
+  consistency_start_epoch: 100
+  consistency_ramp_epochs: 0
+  lambda_consistency: 0.5
+  lambda_normal: 0.1
+  bidirectional_consistency: true
+  lambda_pc: 1.0
+  lambda_normal_pc: 0.1
+  num_pc_points: 8192
+  gt_pc_size: 8192
+
+train:
+  epochs: 1000
+  batch_size: 32
+  accum_iter: 2
+
+optimizer:
+  blr: 5.0e-4
+  weight_decay: 1.0e-4
+
+data:
+  folder: /mnt/LIVELAB_NAS/shashank/3d_joint_rep/data/shapenet_npz
+  augment: false
+
+output_dir: output/ae/pointnet_both_surfel_1k_cross100_wt0.5
+log_dir: output/ae/pointnet_both_surfel_1k_cross100_wt0.5

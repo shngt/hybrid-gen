@@ -1,0 +1,57 @@
+model:
+  arch: pointnet_deepsdf
+  use_normals: true
+  point_cloud_size: 8192
+  latent_dim: 256
+  enc_dims: [64, 128, 1024]
+  enc_fc_dim: 512
+  sdf_hidden_dim: 512
+  n_sdf_layers: 8
+  sdf_dropout: 0.2
+  sdf_skip_layer: 4
+  pc_hidden_dim: 256
+
+decoder:
+  active: [sdf, pc, occ]
+  use_eikonal: false
+  sdf_clamp: 0.1
+  use_consistency: false
+  lambda_pc: 1.0
+  lambda_normal_pc: 0.1
+  num_pc_points: 8192
+  gt_pc_size: 8192
+  voxel_resolution: 64
+  voxel_base_channels: 64
+  occ_decoder_type: dcgan
+  lambda_occ: 1.0
+
+  # VICReg-style latent regularization (variance + covariance).
+  # Variance-only (chairs_both_dcgan_seed1_latvar_varonly_failed) collapsed PR
+  # 19 → 1.2 by stretching a single axis to σ_1≈20 — the hinge std_d ≥ 1 is
+  # trivially satisfied by a rank-1 stretch. Cov term forces off-diagonal
+  # Cov(Z) toward zero, blocking that shortcut and giving an actual rank
+  # constraint.
+  #
+  # cov_w sized so its term is comparable to var term at the bad-state baseline
+  # (~650 raw → ~3 weighted at ckpt-250 of failed run). Tune down if cov
+  # dominates the loss; tune up if PR stays low.
+  latent_var_loss_weight: 0.1
+  latent_var_target: 1.0
+  latent_cov_loss_weight: 0.005
+
+train:
+  epochs: 1000
+  batch_size: 32
+  accum_iter: 2
+  seed: 1
+
+optimizer:
+  blr: 5.0e-4
+  weight_decay: 1.0e-4
+
+data:
+  folder: /mnt/LIVELAB_NAS/shashank/3d_joint_rep/data/shapenet_npz
+  augment: false
+
+output_dir: output/ae/chairs_both_dcgan_seed1_latvarcov
+log_dir: output/ae/chairs_both_dcgan_seed1_latvarcov
