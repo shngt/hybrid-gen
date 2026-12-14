@@ -68,7 +68,44 @@ Less sensitive to the single final checkpoint than the ep-999 numbers above.
 AdamW per seed, joint − SDF: vol IoU +0.0072 / +0.0001 / +0.0021 (mean +0.0031); near IoU +0.0170 / −0.0074 / +0.0011 (mean +0.0036).
 Joint ≥ SDF-only on vol IoU for every seed, but seed 1 is a tie. Within-run SD (~0.003) ≪ between-seed spread: averaging removes checkpoint noise, not seed noise.
 
-Mesh metrics (Chamfer, F-score) over the same 50 checkpoints and post-hoc averaged weights (SWA / EMA from snapshots; no EMA was kept during training): pending, `crossdecode_reimpl/eval_last50.py`.
+## Mesh metrics, last-50 checkpoint means (AdamW)
+`crossdecode_reimpl/eval_last50.py`: 200 fixed val shapes (same inputs/GT for every run and checkpoint), marching cubes 128³ (all
+components kept), 8192 points each side. cd_l2sq = squared L2 summed both ways ×10³; F@τ from the same samples. 0 empty meshes.
+
+| run | cd_l2sq mean | cd_l2sq median | F@0.01 | F@0.02 |
+|---|---|---|---|---|
+| sdf_adamw_s0 | 3.20 | 0.544 | 0.4148 | 0.7955 |
+| sdf_adamw_s1 | 3.13 | 0.547 | 0.4167 | 0.7955 |
+| sdf_adamw_s2 | 3.56 | 0.552 | 0.4156 | 0.7944 |
+| joint_nvf_adamw_s0 | 3.73 | 0.557 | 0.4157 | 0.7937 |
+| joint_nvf_adamw_s1 | 3.48 | 0.567 | 0.4133 | 0.7929 |
+| joint_nvf_adamw_s2 | 3.31 | 0.564 | 0.4146 | 0.7934 |
+
+Paired per shape (each shape's metric averaged over the 50 checkpoints), joint − SDF, bootstrap 95% CI over shapes:
+| seed | Δ median cd_l2sq | Δ mean F@0.01 | Δ mean F@0.02 |
+|---|---|---|---|
+| 0 | −0.0011 [−0.0021, +0.0006] | +0.0008 [−0.0045, +0.0039] | −0.0018 [−0.0067, +0.0016] |
+| 1 | +0.0043 [+0.0029, +0.0072] | −0.0034 [−0.0049, −0.0015] | −0.0025 [−0.0050, +0.0002] |
+| 2 | +0.0009 [−0.0001, +0.0016] | −0.0010 [−0.0020, −0.0000] | −0.0010 [−0.0027, +0.0010] |
+
+**No joint advantage on mesh metrics**: differences are <1% of the metric; seed 1 is significantly (slightly) worse for joint, seeds 0/2 null.
+At this resolution/sampling the metrics sit near a floor (all runs: median CD 0.54–0.57, F@0.02 ≈ 0.79).
+
+## Post-hoc averaged weights (no EMA was kept during training)
+Built from the 5-epoch snapshots over ep 755–999: `swa50` = uniform average, `emaN` = weights 0.5^((999−e)/N). Same 200 shapes;
+IoU here is on 20k random vol/near points per shape (not comparable to the training-log IoU).
+
+| run | weights | vol IoU | near IoU | cd_l2sq med | F@0.02 |
+|---|---|---|---|---|---|
+| sdf_adamw_s0 | ep999 / swa50 / ema25 / ema100 | 0.9173 / 0.9179 / 0.9167 / 0.9172 | 0.8292 / 0.8272 / 0.8282 / 0.8277 | 0.561 / 0.556 / 0.545 / 0.555 | 0.7959 / 0.7935 / 0.7953 / 0.7932 |
+| sdf_adamw_s1 | ″ | 0.9240 / 0.9218 / 0.9234 / 0.9235 | 0.8450 / 0.8433 / 0.8440 / 0.8441 | 0.561 / 0.549 / 0.545 / 0.563 | 0.7955 / 0.7949 / 0.7945 / 0.7950 |
+| sdf_adamw_s2 | ″ | 0.9237 / 0.9182 / 0.9230 / 0.9189 | 0.8347 / 0.8297 / 0.8371 / 0.8265 | 0.558 / 0.596 / 0.585 / 0.592 | 0.7937 / 0.7943 / 0.7928 / 0.7937 |
+| joint_nvf_adamw_s0 | ″ | 0.9261 / 0.9239 / 0.9249 / 0.9258 | 0.8511 / 0.8509 / 0.8512 / 0.8520 | 0.563 / 0.564 / 0.551 / 0.564 | 0.7940 / 0.7943 / 0.7941 / 0.7934 |
+| joint_nvf_adamw_s1 | ″ | 0.9202 / 0.9176 / 0.9207 / 0.9209 | 0.8349 / 0.8343 / 0.8353 / 0.8350 | 0.556 / 0.557 / 0.585 / 0.580 | 0.7934 / 0.7937 / 0.7931 / 0.7931 |
+| joint_nvf_adamw_s2 | ″ | 0.9219 / 0.9220 / 0.9232 / 0.9216 | 0.8400 / 0.8386 / 0.8415 / 0.8400 | 0.566 / 0.569 / 0.565 / 0.560 | 0.7935 / 0.7933 / 0.7930 / 0.7939 |
+
+**Averaging doesn't help**: changes are within ±0.002 IoU with no consistent sign (one exception: sdf_s2 SWA/EMA100 lose ~0.005–0.008
+near IoU). Expected — the cosine schedule has already decayed the LR to ~1e-7, so the final weights are effectively an average already.
 
 ## Observations
 - Muon reaches a much lower loss when it survives (near IoU ~0.90–0.91 vs ~0.87–0.88), but 2 of 6 weight-1 runs collapsed and 2 of 3 weight-10 runs degraded late.
